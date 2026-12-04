@@ -1,0 +1,52 @@
+# Flottenmodus v2
+
+v2 erweitert den lesenden Collector. Ein eigener Absenderprozess verschlüsselt und signiert Berichte. Ein eigener Empfänger akzeptiert verschlüsselte MIME-Nachrichten aus einer dedizierten Zustellroute und erzeugt Empfehlungen aus validierten Messwerten. Kein Baustein führt Empfehlungen aus.
+
+## Datenvertrag und Grenzen
+
+- Der [v2-Berichtsvertrag](report-v2.schema.json) enthält `schema_version`, Host-Alias, Berichts-ID, Erfassungszeit und Umgebung. `legacy` enthält den unveränderten v1-Feldvertrag. v1 bleibt über die bisherige CLI und den bisherigen Anhang verfügbar. Die APT-Adapter nutzen jetzt Debian-Versionsreihenfolge und übernehmen bei der Auswahl keine Downgrades als neue Beobachtungen. [v1-Schema](../mocu_sysdata/linux-status-v1.schema.json)
+- Jeder Moduldatensatz unterscheidet technische Erfassung, Quelle, Beobachtungszeit, Messfenster, Istwerte, optionale Sollwerte und feste Fehlercodes. `null` bedeutet fehlende Evidenz. `not_configured`, `not_available`, `unsupported`, `stale`, `partial`, `truncated` und `error` sind keine Zustandsbewertungen. Ein Sollwert allein liefert keinen Laufzeitbeleg.
+- Felder, Skalartypen, Wertebereiche und Enumerationen stehen im [Vertrag für Beobachtungsexporte](exports-v2.schema.json). Sonstige Felder und doppelte JSON-Schlüssel führen zur Ablehnung. Versionen aus dem Docker-Engine-Export sind auf numerische Versionen begrenzt. Ein Digest wird nur über einen ausdrücklich freigegebenen öffentlichen Scanexport verarbeitet.
+- 16 Einträge je Modul, höchstens 64 aktivierte Exportaliasse, 16 KiB je Quelldatei und 64 KiB je Bericht. Truncation erhöht `omitted`. Speicher-, Dienst-, Backup- und APT-Belege bleiben bei der Kürzung länger erhalten. Die Erhebung bewertet ihre Bedeutung nicht. Die lokalen Worker haben feste Zeitbudgets. Die Dienstvorlagen setzen zusätzliche harte Laufzeitgrenzen.
+- Verwende kurze neutrale Aliase aus ASCII. Ein Alias stammt aus der administrativen Freigabeliste oder dem Collector. Inhalte eines Exports können keinen Alias erzeugen. Administrative Freigaben müssen semantisch neutrale Bezeichner verwenden. Ein regulärer Ausdruck kann die Bedeutung eines erlaubten Bezeichners nicht prüfen.
+
+| Quelle und Berechtigung | Modul und Zweck |
+| --- | --- |
+| Lesbare numerische Linux-Dateien `/proc/stat`, `loadavg`, `uptime`, `meminfo`, `vmstat`, `pressure/{cpu,memory,io}` | CPU-Anzahl, Load, Uptime, CPU-Fenster, I/O-Wait, RAM, Swap, globale OOM-Zähler und Druckwerte. CPU-Zähler werden differenziert, Resets bleiben sichtbar. |
+| Lokaler APT-Cache, konfigurierter Codename und Debian-Archivschlüsselbund. `org.freedesktop.timedate1.NTPSynchronized` ist ein einzelner D-Bus-Wert. | Archive, Signatur und Hash, signierte `Date` und `Valid-Until`, Uhrstatus, lokal bereitgestellter Nachweis der letzten vollständigen Aktualisierung, Zähler nicht belegter installierter Versionen. APT-Anzeigen sind archivbezogene Beobachtungen. CVE-Zuordnung, Debian-Backports und Produkt-Support können zusätzliche öffentliche Quellen erfordern. [Debian Security FAQ](https://www.debian.org/security/faq.html) |
+| Exakt freigegebene lokale Mountpunkte, Kernel-Mountinformationen und `statvfs`. | Kapazität, freie/verfügbare Bytes, Inodes, Dateisystemtyp, Read-only-Zustand. Kategoriengrößen oder Löschfreigaben benötigen eigene Beobachtungsexporte. |
+| Freigegebene Interfaces, feste Dateien unter `/sys/class/net/<Interface>`. | Linkstatus, Carrier, MTU, Bytes, Fehler und Drops. Raten stammen aus begrenzten Messfenstern. |
+| Freigegebene Units, D-Bus `GetUnit` und einzelne `get-property`-Abfragen. | Aktivstatus, Neustarts, Exitstatus, freigegebene cgroup-Zähler und Timerzeitpunkte. Soll-Aktivstatus kommt aus dem Profil. |
+| Streng typisierte Dateien eines ausdrücklich freigegebenen Exporters. | Ereigniszähler, Jobstatus, Docker-Engine, Container, Speicher, Images, Swarm, Hardware, Netzwerkprüfungen, Ports, Härtung, Zertifikate, Anwendungsprofile und ergänzende Debian-Supportdaten. Der Collector greift ausschließlich auf die freigegebenen skalaren Projektionen zu. |
+
+Prozessumgebungen, vollständige Argumentlisten, Historien, Schlüssel-, Token- und Passwortdateien, Rohlogs, Nutzdaten, HTTP-Header, URL-Parameter, SQL, vollständige Docker-/Compose-/systemd-/Firewall-Dumps und Dateinamensinventare gehören zu den ausgeschlossenen Quellen. Es werden keine freien Fehlertexte oder Debugausgaben von Worker-Prozessen übernommen. Kein Docker-Socket, sudo oder Paketupdate ist für die Erhebung vorgesehen. Für v1-kompatible APT-Informationen verarbeitet die Debian-Bibliothek lokale APT-Konfiguration und Paketmetadaten intern. Der Betreiber muss die Leserechte für APT-Authentifizierungsdateien und die Lage möglicher Inline-Zugangsdaten vor der Freigabe prüfen. Die Tests belegen die Schutzgrenzen für die abgedeckten Schnittstellen.
+
+## Sichere Exportquelle freigeben
+
+Die Exportwurzel `/run/mocu-sysdata-collector/exports` wird vom Betreiber angelegt. Pro Modul gibt es ein festes Unterverzeichnis und je Alias die Datei `<alias>.json`. Kein Dateipfad stammt aus der Beobachtung. Datei und Elternverzeichnisse müssen zum jeweiligen Produzenten bzw. zu root gehören und ohne Gruppen-/Fremdschreibrecht auskommen. Symlinks und nicht reguläre Dateien werden abgelehnt. Lege für die Übergabe an den Collector ein Verzeichnis mit geeigneter Gruppe und Setgid-Bit an. Die Hilfs-CLI schreibt atomar mit Modus 0640.
+
+Ein Backup-Job kann das freigegebene Ergebnis seines eigenen Laufs am Ende direkt als Skalare übergeben. Die Produktionsintegration setzt den tatsächlichen Job-Zeitpunkt und dessen Werte ein. Ein Muster steht unter [Backup-Export](../examples/fleet.backup-export.json).
+
+```bash
+/usr/bin/python3 -B -m mocu_sysdata.fleet publish backups nightly < examples/fleet.backup-export.json
+```
+
+Der Publisher empfängt nur die sichere Projektion und ist keine Schwärzungsstufe. Insbesondere dient ein Docker-CLI-Formatstring nicht als Nachweis, dass eine vorangehende API-Abfrage ausschließlich harmlose Werte enthielt. Fehlt für ein gewünschtes Feld ein geeigneter Produzent, bleibt es unbeobachtet. Ports werden zusammen mit dem verifizierten Docker-Forwarding betrachtet. Ein lokaler Bindungsbereich beweist keine externe Erreichbarkeit. Unreferenzierte Docker-Artefakte können erst nach Betreiberfreigabe und geprüftem Backup bzw. Retention in eine manuelle Prüfung übernommen werden. [Docker-Firewall und Paketfilterung](https://docs.docker.com/engine/network/packet-filtering-firewalls/)
+
+## Pilot, Schlüssel und Transport
+
+1. Paketverzeichnis root-verwaltet nach `/opt/mocu-sysdata-collector` kopieren. Debian-Pakete `python3-apt`, `gnupg`, `msmtp` sowie systemd und Debian-Archivschlüsselbund bereitstellen. v1-Hostprofil weiterverwenden und das [v2-Beispielprofil](../examples/fleet.options.json) unter `/etc/mocu-sysdata-collector/fleet.json` mit konkreten Freigaben ablegen. Alle Rollen beginnen mit deaktivierten Timern.
+2. Getrennte Konten `mocu-sysdata` und `mocu-transport` installieren. `mocu-fleet-report` vermittelt reinen Lesezugriff für den Absender auf den Laufzeitbericht. Der Collector erhält keinen Zugriff auf die Schlüssel, SMTP-Konfiguration oder Transportqueue. Das systemd-Profil erlaubt dem Collector nur Unix-Sockets. Der Messdienst speichert höchstens 96 Messpunkte von 24 Stunden. Standard sind 15 Minuten, Versandberichte täglich.
+3. Pro Host einen eigenen OpenPGP-Signaturschlüssel bereitstellen. Das Empfängerschlüsselpaar separat halten. Fingerabdrücke separat verifizieren. Der Sender benötigt nur den eigenen privaten Signaturschlüssel und den öffentlichen Empfängerschlüssel. Der Empfänger benötigt den eigenen privaten Entschlüsselungsschlüssel und verifizierte öffentliche Hostschlüssel. Schlüsselverzeichnisse gehören der jeweiligen Rolle und haben Modus 0700. Lege die [Transportkonfiguration](../examples/fleet.transport.json) root-verwaltet und für den Transportdienst lesbar unter `fleet-transport.json` ab. Verwende ein eigenes authentifiziertes `msmtp`-Konto `collector`, exakte Absenderbindung, festen Empfänger, TLS mit Zertifikatsprüfung und neutrale öffentliche Mailidentitäten. Zugangsdaten bleiben außerhalb des Projekts. [RFC 8314](https://www.rfc-editor.org/rfc/rfc8314.html)
+4. Die Transportvorlage überträgt den signierten und verschlüsselten Anhang `linux-status-v2.json.pgp` im bisherigen Betreff-Filter. Nur verschlüsselte Nachrichten stehen in der Transportqueue. Die Queue begrenzt sich auf drei Nachrichten, 72 Stunden und drei Versuche. Eine SMTP-Annahme ist ein Übergabeereignis. Prüfe tatsächlichen Empfang, die Bericht-ID und sämtliche Transportheader separat. Ein Timeout nach Annahme kann eine Wiederholung verursachen.
+5. Leite ausschließlich Nachrichten der dedizierten v2-Route als MIME an den Empfänger weiter. Ein separates Konto betreibt dessen Schlüssel und Datenbank, beispielsweise mit dem [Empfängerprofil](../examples/fleet.receiver.json). Es gibt keinen IMAP-Client. Der Empfänger behandelt MIME-Text als Daten, verifiziert Schlüssel und Hostzuordnung, akzeptiert bekannte Schemata, dedupliziert IDs und prüft Erfassungszeit. Maximales Replay-Fenster sind 72 Stunden, Uhrabweichung bis fünf Minuten. Verspätete Berichte bleiben zeitlich eingeordnet.
+6. Mit einem lesenden Pilotlauf beginnen. Danach signierte Testnachricht, sichere Header, Fehlerübergabe und zwei geplante Läufe verifizieren. Erst nach bestandener Pilotprüfung weitere Hosts aufnehmen. Zur Rücknahme v2-Timer und -Dienste stoppen, die identitätsgebundene Route sperren und v2-Status und Rollen nach Aufbewahrungsregeln entfernen. Eine geprüfte v1-Installation kann separat betrieben werden.
+
+```bash
+/usr/bin/python3 -B -m mocu_sysdata.fleet_receiver --config /etc/mocu-sysdata-collector/fleet-receiver.json \
+  --state /var/lib/mocu-fleet-receiver ingest < message.eml
+/usr/bin/python3 -B -m mocu_sysdata.fleet_receiver --config /etc/mocu-sysdata-collector/fleet-receiver.json \
+  --state /var/lib/mocu-fleet-receiver assess
+```
+
+Die Empfängerhistorie liegt in einer privaten SQLite-Datei. Die Aufbewahrung ist einstellbar. Pro Host gelten höchstens 512 Datensätze zusätzlich zu einem festen Datenbankbudget. Die Regeln unterscheiden bekannte Messungen, Datenlücken und Hochrechnungen. Grenzwerte im Pilotprojekt sind unter anderem 90 Prozent Dateisystembelegung und ein Prognosefenster bis 30 Tage. Der Bericht ist eine Entscheidungshilfe. Änderungen brauchen eine separate Freigabe.

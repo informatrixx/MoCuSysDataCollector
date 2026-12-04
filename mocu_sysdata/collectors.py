@@ -42,7 +42,7 @@ def read_os():
     return report
 
 
-def local_mounts(paths):
+def local_mounts(paths, *, include_types=False):
     allowed = set(paths)
     found = {}
     with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
@@ -54,7 +54,8 @@ def local_mounts(paths):
             path = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), parts[4])
             if path in allowed:
                 found.setdefault(path, []).append(filesystem.split(maxsplit=1)[0])
-    return {path for path, types in found.items() if len(types) == 1 and types[0] in LOCAL_FILESYSTEMS}
+    mounts = {path: types[0] for path, types in found.items() if len(types) == 1 and types[0] in LOCAL_FILESYSTEMS}
+    return mounts if include_types else set(mounts)
 
 
 def read_disks(configured):
@@ -162,13 +163,17 @@ def run_worker(name, options, timeout):
         return decode(result)
 
 
-def collect(config):
+def collect(config, *, apt_details=False):
     report = {"schema_version": 1, "report_id": str(uuid.uuid4()), "host_id": config["host_id"],
               "collected_at": now(), "environment": config["environment"], "issues": []}
     report["os"] = read_os()
+    apt_evidence_details = {}
     try:
         if report["os"]["id"] == "debian":
-            apt, kernel = run_worker("apt", config["apt_codenames"], 65)
+            options = {"codenames": config["apt_codenames"]} if apt_details else config["apt_codenames"]
+            apt, kernel, *extra = run_worker("apt", options, 65)
+            if extra:
+                apt_evidence_details = extra[0]
         else:
             apt, kernel = EMPTY_APT.copy(), EMPTY_KERNEL.copy()
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -221,4 +226,4 @@ def collect(config):
             rows.pop()
             report[name]["truncated"] = True
     validate(report)
-    return report
+    return (report, apt_evidence_details) if apt_details else report

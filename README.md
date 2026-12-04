@@ -2,6 +2,8 @@
 
 Der Collector sammelt lokal freigegebene Debian-Betriebsdaten und liefert sie als JSON-Anhang einer Statusmail. Der Anhang enthält beobachtete Werte, UTC-Zeitstempel und technische Erfassungszustände. Die Bewertung übernimmt der weiterverarbeitende Agent.
 
+Der optional zuschaltbare [Flottenmodus v2](docs/fleet-v2.md) ergänzt Messfenster, sichere Betriebsexporte sowie einen getrennten signierenden Transport und einen Empfänger mit Historie. Der [Umsetzungsstand von Issue #1](docs/issue-1-status.md) dokumentiert implementierte Schnittstellen und offene Pilotprüfungen.
+
 ## Voraussetzungen und lokaler Test
 
 Zielplattformen sind Debian 12 und 13 mit dem System-Python `/usr/bin/python3`, dem Debian-Paket `python3-apt`, `apt`, `dpkg`, `gpgv` und `debian-archive-keyring`. Zum Zeitplan kommt systemd hinzu. Die aktuelle Laufzeitprüfung steht in [SANDBOX-TEST.md](SANDBOX-TEST.md).

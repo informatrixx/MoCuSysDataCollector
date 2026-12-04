@@ -1,0 +1,24 @@
+[Unit]
+Description=Sample MoCu fleet metrics
+
+[Service]
+Type=oneshot
+User=mocu-sysdata
+Group=mocu-fleet-report
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.fleet sample --options /etc/mocu-sysdata-collector/fleet.json --state /var/lib/mocu-fleet-samples
+StateDirectory=mocu-fleet-samples
+StateDirectoryMode=0700
+TimeoutStartSec=30
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX

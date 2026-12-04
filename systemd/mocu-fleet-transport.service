@@ -1,0 +1,27 @@
+[Unit]
+Description=Sign, encrypt and submit a MoCu fleet report
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=mocu-transport
+Group=mocu-transport
+SupplementaryGroups=mocu-fleet-report
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.fleet_transport --config /etc/mocu-sysdata-collector/fleet-transport.json --state /var/lib/mocu-fleet-transport/queue --report /run/mocu-fleet/report.json --send
+StateDirectory=mocu-fleet-transport
+StateDirectoryMode=0700
+TimeoutStartSec=120
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

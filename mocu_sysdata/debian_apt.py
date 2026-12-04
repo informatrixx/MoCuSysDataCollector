@@ -2,6 +2,8 @@
 import hashlib
 import re
 import subprocess
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from .contracts import ARCH, PACKAGE, VERSION, matches
@@ -73,6 +75,7 @@ def verify_package_files(apt_pkg, cache, allowed):
         package_files[cache_name] = package_file
 
     verified = {}
+    manifests = {}
     checked = set()
     for source in source_list.list:
         if not matches(source.dist, r"[A-Za-z0-9][A-Za-z0-9.-]{0,63}"):
@@ -97,13 +100,28 @@ def verify_package_files(apt_pkg, cache, allowed):
             file = matching.get(apt_pkg.uri_to_filename(base + name))
             if file is not None and file.codename == codename and matches_index(file.filename, size, checksum):
                 verified[file.id] = (codename, label == "Debian-Security")
-    return verified
+                manifests[(codename, prefix)] = {
+                    "codename": codename, "date": release_time(release.get("Date")),
+                    "valid_until": release_time(release.get("Valid-Until")), "security": label == "Debian-Security",
+                }
+    return verified, list(manifests.values())
 
 
-def package_rows(packages, candidate_for, verified, hold_state, running_release):
+def release_time(value):
+    try:
+        instant = parsedate_to_datetime(value)
+        if instant.tzinfo is not None:
+            return instant.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError, TypeError):
+        pass
+    return None
+
+
+def package_rows(packages, candidate_for, verified, hold_state, running_release, newer=None, coverage=None):
     reports, kernels = [], []
     apt_truncated = kernel_truncated = False
     running = None
+    newer = newer or (lambda other, current: other != current)
 
     for package in packages:
         installed = package.current_ver
@@ -114,6 +132,8 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release)
         visible_installed = installed.ver_str if sources & verified.keys() and matches(
             installed.ver_str, VERSION
         ) else None
+        if coverage is not None and visible_installed is None:
+            coverage["unproven_installed_count"] += 1
         name, arch = package.name, package.architecture
         if not matches(name, PACKAGE) or not matches(arch, ARCH):
             continue
@@ -125,7 +145,7 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release)
 
         security = set()
         for version in package.version_list:
-            if version.ver_str == installed.ver_str:
+            if not newer(version.ver_str, installed.ver_str):
                 continue
             if any(verified.get(file.id, (None, False))[1] for file, _ in version.file_list):
                 if matches(version.ver_str, VERSION):
@@ -139,10 +159,10 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release)
             if candidate_files and candidate_files <= verified.keys():
                 if matches(candidate.ver_str, VERSION):
                     visible_candidate = candidate.ver_str
-                elif candidate.ver_str != installed.ver_str:
+                elif newer(candidate.ver_str, installed.ver_str):
                     apt_truncated = True
 
-        if security or (visible_candidate is not None and visible_candidate != installed.ver_str):
+        if security or (visible_candidate is not None and newer(visible_candidate, installed.ver_str)):
             apt_truncated |= len(security) > 12
             reports.append({
                 "package": name, "arch": arch, "installed": visible_installed,
@@ -157,11 +177,13 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release)
     return reports[:160], kernels[:32], running, apt_truncated, kernel_truncated
 
 
-def read_apt(allowed):
+def read_apt(allowed, *, details=False):
+    evidence = {"indexes": [], "unproven_installed_count": None}
     if not allowed:
-        return {"status": "not_configured", "archive_codenames": [], "packages": [], "truncated": False}, {
+        result = {"status": "not_configured", "archive_codenames": [], "packages": [], "truncated": False}, {
             "status": "not_available", "running": None, "installed": [], "truncated": False,
         }
+        return (*result, evidence) if details else result
     import apt_pkg
 
     apt_pkg.init_config()
@@ -172,29 +194,33 @@ def read_apt(allowed):
     status_file = Path(apt_pkg.config.find_file("Dir::State::status"))
     lists_before, status_before = lists.stat(), status_file.stat()
     cache = apt_pkg.Cache()
-    verified = verify_package_files(apt_pkg, cache, set(allowed))
+    verified, evidence["indexes"] = verify_package_files(apt_pkg, cache, set(allowed))
     found = sorted({codename for codename, _ in verified.values()})
     if not found:
-        return {"status": "not_available", "archive_codenames": [], "packages": [], "truncated": False}, {
+        result = {"status": "not_available", "archive_codenames": [], "packages": [], "truncated": False}, {
             "status": "not_available", "running": None, "installed": [], "truncated": False,
         }
+        return (*result, evidence) if details else result
 
     dependency_cache = apt_pkg.DepCache(cache)
     with open("/proc/sys/kernel/osrelease", encoding="ascii") as kernel_file:
         running_release = kernel_file.read(128).strip()
     if not matches(running_release, r"[0-9][a-z0-9.+~\-]{0,95}"):
         running_release = None
+    evidence["unproven_installed_count"] = 0
     reports, kernels, running, apt_truncated, kernel_truncated = package_rows(
         cache.packages, dependency_cache.get_candidate_ver, verified, apt_pkg.SELSTATE_HOLD, running_release,
+        newer=lambda other, current: apt_pkg.version_compare(other, current) > 0, coverage=evidence,
     )
     for path, before in ((lists, lists_before), (status_file, status_before)):
         after = path.stat()
         if (before.st_ino, before.st_ctime_ns) != (after.st_ino, after.st_ctime_ns):
             raise ValueError("apt_snapshot_changed")
-    return {
+    result = {
         "status": "ok" if set(allowed) == set(found) else "partial",
         "archive_codenames": found, "packages": reports, "truncated": apt_truncated,
     }, {
         "status": "ok" if running is not None else "partial" if kernels else "not_available",
         "running": running, "installed": kernels, "truncated": kernel_truncated,
     }
+    return (*result, evidence) if details else result

@@ -1,4 +1,5 @@
 """Closed input and output contracts."""
+import argparse
 import json
 import os
 import re
@@ -15,6 +16,15 @@ UTC_TIME = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 MAX_REPORT = 64 * 1024
 MAX_INPUT = 16 * 1024
 SCHEMA = json.loads(Path(__file__).with_name("linux-status-v1.schema.json").read_text())
+
+
+class SafeParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    def error(self, message):
+        self.exit(2, "invalid_arguments\n")
 
 
 def matches(value, pattern):

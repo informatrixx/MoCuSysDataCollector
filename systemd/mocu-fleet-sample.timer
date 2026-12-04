@@ -1,0 +1,9 @@
+[Unit]
+Description=Sample MoCu fleet metrics four times an hour
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=90s
+
+[Install]
+WantedBy=timers.target

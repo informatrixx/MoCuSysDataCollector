@@ -1,0 +1,27 @@
+[Unit]
+Description=Collect MoCu fleet telemetry into a protected runtime report
+
+[Service]
+Type=oneshot
+User=mocu-sysdata
+Group=mocu-fleet-report
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.fleet collect --config /etc/mocu-sysdata-collector/config.json --options /etc/mocu-sysdata-collector/fleet.json --state /var/lib/mocu-fleet-samples --output /run/mocu-fleet/report.json
+RuntimeDirectory=mocu-fleet
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=mocu-fleet-samples
+StateDirectoryMode=0700
+TimeoutStartSec=180
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
