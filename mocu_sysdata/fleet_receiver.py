@@ -20,6 +20,9 @@ MAX_REPORTS_PER_HOST = 512
 REPLAY_AGE = timedelta(hours=72)
 FUTURE = timedelta(minutes=5)
 UNKNOWN = {"not_available", "unsupported", "stale", "partial", "truncated", "error"}
+DEFAULT_LIMITS = {"disk_used_bp": 9000, "disk_growth_days": 30, "certificate_days": 14, "support_days": 180}
+LIMIT_RANGES = {"disk_used_bp": (1, 10000), "disk_growth_days": (1, 365),
+                "certificate_days": (1, 90), "support_days": (1, 365)}
 
 
 def config_for(config):
@@ -39,7 +42,10 @@ def config_for(config):
         raise ValueError("host_limit")
     signers = set()
     for alias, host in hosts.items():
-        fields(host, ("sender", "signer", "environment", "expected_interval_seconds", "backup_max_age_seconds"))
+        if not isinstance(host, dict):
+            raise ValueError("host_config")
+        host = {"limits": {}, **host}
+        fields(host, ("sender", "signer", "environment", "expected_interval_seconds", "backup_max_age_seconds", "limits"))
         if not matches(alias, ALIAS) or not matches(host["sender"], EMAIL) or not fingerprint(host["signer"]) or (
             host["signer"] in signers or host["environment"] not in ("sandbox", "production")
         ):
@@ -47,6 +53,14 @@ def config_for(config):
         for key in ("expected_interval_seconds", "backup_max_age_seconds"):
             if type(host[key]) is not int or not 900 <= host[key] <= 2592000:
                 raise ValueError("host_interval")
+        limits = host["limits"]
+        if not isinstance(limits, dict) or set(limits) - DEFAULT_LIMITS.keys():
+            raise ValueError("host_threshold")
+        for key, value in limits.items():
+            lower, upper = LIMIT_RANGES[key]
+            if type(value) is not int or not lower <= value <= upper:
+                raise ValueError("host_threshold")
+        hosts[alias] = {**host, "limits": {**DEFAULT_LIMITS, **limits}}
         signers.add(host["signer"])
     return config
 
@@ -113,9 +127,13 @@ ACTIONS = {
     "oom_observed": ("high", "Check memory demand and permitted resource limits.", "Reduces risk of further job loss."),
     "events_observed": ("medium", "Review the allowed event source for the affected time window.", "Finds recurring errors."),
     "backup_failed": ("high", "Inspect the backup job and validate a recovery point.", "Restores backup coverage."),
+    "backup_integrity_failed": ("high", "Validate a separate recovery point and inspect integrity checks.", "Reduces recovery risk."),
     "backup_overdue": ("high", "Check the job schedule and most recent successful backup.", "Identifies recovery gaps."),
     "security_update": ("high", "Review the applicable Debian advisory and plan the update.", "Reduces exposure."),
     "advisory_match": ("high", "Review the distribution-specific Debian advisory and fix version.", "Reduces exposure."),
+    "support_deadline": ("medium", "Plan an upgrade with continued Debian support.", "Maintains update coverage."),
+    "restart_pending": ("medium", "Confirm the restart reason and arrange a maintenance window.", "Allows pending changes to take effect."),
+    "application_unhealthy": ("high", "Review the approved application health indicators.", "Helps restore the service."),
     "docker_unhealthy": ("high", "Check the affected container and its dependencies.", "Identifies service impact."),
     "docker_port_unverified": ("medium", "Verify Docker forwarding policy for the published port.", "Confirms protection."),
     "hardware_degraded": ("high", "Verify hardware health and backup availability.", "Protects against data loss."),
@@ -129,19 +147,21 @@ ACTIONS = {
 def findings(report, earlier, host, policy, instant, advisories=None):
     result = []
     collected = timestamp(report["collected_at"])
+    limits = policy.get("limits", DEFAULT_LIMITS)
+    delayed = (instant - collected).total_seconds() > policy["expected_interval_seconds"]
 
     def add(code, module, alias, evidence, *, uncertain=False, window=None):
         severity, recommendation, benefit = ACTIONS[code]
         result.append({
             "code": code, "severity": severity, "host_id": host, "module": module, "alias": alias,
             "evidence": evidence, "observed_at": report["collected_at"], "window_seconds": window,
-            "uncertainty": "partial_or_projected" if uncertain else "observed",
+            "uncertainty": "partial_or_projected" if uncertain or delayed else "observed",
             "recommendation": recommendation, "benefit": benefit,
             "risk": "Changes can affect availability or recovery.",
             "approval": "operator_approval_required_for_changes",
         })
 
-    if (instant - collected).total_seconds() > policy["expected_interval_seconds"]:
+    if delayed:
         add("report_missing", "delivery", host, {"last_received_report_at": report["collected_at"]}, uncertain=True)
 
     def prior(module, alias):
@@ -167,14 +187,14 @@ def findings(report, earlier, host, policy, instant, advisories=None):
             if module == "disk":
                 total, available = values["total_bytes"], values["available_bytes"]
                 if total and available is not None:
-                    if available * 10 <= total:
+                    if (total - available) * 10000 >= total * limits["disk_used_bp"]:
                         add("filesystem_pressure", module, alias, {"available_bytes": available, "total_bytes": total})
                     prior_free = previous.get("available_bytes")
                     if interval and interval >= 21600 and previous.get("total_bytes") == total and (
                         prior_free is not None and prior_free > available
                     ):
                         remaining_seconds = available * interval // (prior_free - available)
-                        if remaining_seconds <= 30 * 86400:
+                        if remaining_seconds <= limits["disk_growth_days"] * 86400:
                             add("filesystem_growth", module, alias, {"remaining_seconds": remaining_seconds,
                                 "available_bytes": available, "previous_available_bytes": prior_free},
                                 uncertain=True, window=interval)
@@ -210,6 +230,8 @@ def findings(report, earlier, host, policy, instant, advisories=None):
             elif module == "backups":
                 if values["outcome"] == "failure":
                     add("backup_failed", module, alias, {"outcome": "failure"}, window=row["window_seconds"])
+                if values["integrity"] == "failure":
+                    add("backup_integrity_failed", module, alias, {"integrity": "failure"}, window=row["window_seconds"])
                 last = values["last_success_at"]
                 if last is None:
                     add("unknown", module, alias, {"last_success_at": None}, uncertain=True)
@@ -229,8 +251,14 @@ def findings(report, earlier, host, policy, instant, advisories=None):
             elif module == "hardware" and (values["health"] == "failed" or values["raid_degraded"] is True):
                 add("hardware_degraded", module, alias, {"health": values["health"], "raid_degraded": values["raid_degraded"]})
             elif module == "certificates" and values["expires_at"]:
-                if timestamp(values["expires_at"]) - instant <= timedelta(days=14):
+                if timestamp(values["expires_at"]) - instant <= timedelta(days=limits["certificate_days"]):
                     add("certificate_expiry", module, alias, {"expires_at": values["expires_at"]})
+            elif module == "debian_support" and values["support_until"]:
+                if timestamp(values["support_until"]) - instant <= timedelta(days=limits["support_days"]):
+                    add("support_deadline", module, alias, {"support_until": values["support_until"]})
+            elif module == "applications" and (values["healthy"] is False or values["replication_ok"] is False):
+                add("application_unhealthy", module, alias,
+                    {"healthy": values["healthy"], "replication_ok": values["replication_ok"]})
             elif module == "docker_images" and values["fixable_critical"] and values["scanned_at"] and (
                 timedelta(0) <= instant - timestamp(values["scanned_at"]) <= timedelta(hours=36)
             ):
@@ -243,12 +271,17 @@ def findings(report, earlier, host, policy, instant, advisories=None):
                 "owner_approved_candidate", "backup_verified", "retention_met",
             )):
                 add("cleanup_review", module, alias, {"owner_approved_candidate": True})
-            if module in ("hardening", "docker_containers", "ports"):
+            if module in ("hardening", "docker_engine", "docker_containers", "ports"):
                 drift = {key: {"expected": value, "observed": values[key]} for key, value in expected.items()
                          if value is not None and values[key] is not None and value != values[key]}
                 if drift:
                     add("settings_drift", module, alias, drift)
 
+    if report["legacy"]["reboot"]["marker_present"] is True:
+        add("restart_pending", "reboot", host, {"marker_present": True})
+    elif any(row["status"] == "ok" and row["values"]["restart_pending"] is True
+             for row in report["modules"]["debian_support"]["records"]):
+        add("restart_pending", "debian_support", host, {"restart_pending": True})
     apt = report["legacy"]["apt"]
     indexes = report["modules"]["apt_indexes"]
     updated = timestamp(apt["index_updated_at"]) if apt["index_updated_at"] is not None else None

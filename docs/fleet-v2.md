@@ -51,6 +51,6 @@ Optionale skalare Produzenten stehen unter `python3 -m mocu_sysdata.fleet_source
   --state /var/lib/mocu-fleet-receiver assess
 ```
 
-Die Empfängerhistorie liegt in einer privaten SQLite-Datei. Die Aufbewahrung ist einstellbar. Pro Host gelten höchstens 512 Datensätze zusätzlich zu einem festen Datenbankbudget. Die Regeln unterscheiden bekannte Messungen, Datenlücken und Hochrechnungen. Grenzwerte im Pilotprojekt sind unter anderem 90 Prozent Dateisystembelegung und ein Prognosefenster bis 30 Tage. Der Bericht ist eine Entscheidungshilfe. Änderungen brauchen eine separate Freigabe.
+Die Empfängerhistorie liegt in einer privaten SQLite-Datei. Die Aufbewahrung ist einstellbar. Pro Host gelten höchstens 512 Datensätze zusätzlich zu einem festen Datenbankbudget. Die Regeln unterscheiden bekannte Messungen, Datenlücken und Hochrechnungen. Optionale Grenzen je Host stehen unter `limits`. Die Vorgaben sind `disk_used_bp: 9000` (90 Prozent), `disk_growth_days: 30`, `certificate_days: 14` und `support_days: 180`. Änderungen brauchen eine separate Freigabe.
 
 Für zusätzliche DSA-/DLA-Meldungen kann der Empfänger eine root-verwaltete, zuvor verifizierte [Advisory-Projektion](../examples/fleet.advisories.json) einlesen. Der Vergleich nutzt Debian-Release, Architektur, belegte Binärpaketversion und Paketspur. Basis- und Backports-Versionen werden getrennt behandelt. Der Abgleich setzt eine gepflegte Zuordnung von Quell- zu Binärpaketen voraus und deckt die im Bericht belegten Paketversionen ab.

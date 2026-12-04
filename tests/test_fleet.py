@@ -234,6 +234,18 @@ class ReceiverTests(unittest.TestCase):
         result, = debian_advisories.affected(report, {("13", "backports", "amd64", "fixture"): [data]})
         self.assertEqual(result["track"], "backports")
 
+    def test_support_timer_and_backup_rules_accept_only_measured_inputs(self):
+        config = self.profile()["hosts"]["pilot-01"]
+        report = report_at()
+        earlier = report_at("2026-11-30T04:30:00Z")
+        measured(earlier, "services", "timer", active_state="active", next_trigger_at="2026-12-01T04:00:00Z")
+        measured(report, "services", "timer", active_state="active", last_trigger_at="2026-11-30T04:00:00Z")
+        measured(report, "backups", "nightly", outcome="success", integrity="failure", last_success_at=TIME)
+        measured(report, "debian_support", "debian", support_until="2027-01-01T00:00:00Z", restart_pending=True)
+        findings = receiver.findings(report, [earlier], "pilot-01", config, timestamp(TIME))
+        self.assertTrue({"timer_overdue", "backup_integrity_failed", "support_deadline", "restart_pending"}
+                        .issubset({finding["code"] for finding in findings}))
+
 
 class SafeSourceTests(unittest.TestCase):
     def test_docker_reads_only_scalar_cgroup_files(self):
