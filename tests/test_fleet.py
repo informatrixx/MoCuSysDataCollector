@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mocu_sysdata import fleet, fleet_contract as contract, fleet_receiver as receiver, fleet_transport as transport
-from mocu_sysdata import metrics, sampling
+from mocu_sysdata import debian_advisories, fleet_sources, metrics, sampling
 from mocu_sysdata.collectors import collect
 from mocu_sysdata.contracts import decode, encode, now, timestamp
 
@@ -221,6 +221,51 @@ class ReceiverTests(unittest.TestCase):
         finding = receiver.findings(report, [], "pilot-01", self.profile()["hosts"]["pilot-01"], timestamp(TIME))
         self.assertTrue(any(row["module"] == "apt" and row["code"] == "unknown" for row in finding))
         self.assertFalse(any(row["code"] == "security_update" for row in finding))
+
+    def test_advisory_track_does_not_apply_base_policy_to_backports(self):
+        report = report_at()
+        report["legacy"]["os"]["version_id"] = "13"
+        item = {"package": "fixture", "arch": "amd64", "installed": "1:2.0-1~bpo13+1", "candidate": None,
+                "hold": False, "security_versions": []}
+        report["legacy"]["apt"]["packages"] = [item]
+        data = {"advisory": "DSA-123456-1", "fixed_version": "2:1.0-1"}
+        self.assertEqual(list(debian_advisories.affected(report, {("13", "base", "amd64", "fixture"): [data]})), [])
+        data["fixed_version"] += "~bpo13+2"
+        result, = debian_advisories.affected(report, {("13", "backports", "amd64", "fixture"): [data]})
+        self.assertEqual(result["track"], "backports")
+
+
+class SafeSourceTests(unittest.TestCase):
+    def test_docker_reads_only_scalar_cgroup_files(self):
+        cgroup = {
+            "memory.current": b"32\n", "memory.max": b"max\n", "pids.current": b"2\n",
+            "pids.max": b"128\n", "cpu.stat": b"usage_usec 4\nthrottled_usec 2\n",
+            "memory.events.local": b"oom_kill 3\n", "cpu.max": b"50000 100000\n",
+        }
+        def fixed(path, uid, limit):
+            self.assertEqual(uid, 0)
+            self.assertIn(path.name, cgroup)
+            return cgroup[path.name]
+        with patch.object(fleet_sources, "protected_file", side_effect=fixed):
+            values = fleet_sources.docker_resources("a" * 64)
+        self.assertEqual(values["memory_bytes"], 32)
+        self.assertFalse(values["memory_limited"])
+        self.assertEqual(values["oom_kills"], 3)
+        self.assertEqual(values["cpu_usage_nsec"], 4000)
+        self.assertNotIn("runtime", values)
+        self.assertRaises(ValueError, fleet_sources.docker_resources, "../etc/shadow")
+
+    def test_network_output_has_no_address_or_payload(self):
+        target = {"name": "loopback-fixture.example.invalid", "port": 443}
+        address = (2, 1, 6, "", ("127.0.0.1", 443))
+        with patch.object(fleet_sources.socket, "getaddrinfo", return_value=[address]), patch.object(
+            fleet_sources.socket, "socket",
+        ) as connection:
+            observed = fleet_sources.network_check(target)
+        connection.return_value.__enter__.return_value.connect.assert_called_once_with(address[-1])
+        self.assertTrue(observed["reachable"])
+        self.assertNotIn(b"127.0.0.1", encode(observed))
+        self.assertNotIn(target["name"].encode(), encode(observed))
 
 
 @unittest.skipUnless(shutil.which("gpg"), "GnuPG unavailable")

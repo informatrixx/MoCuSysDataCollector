@@ -26,8 +26,13 @@ def load_options(path):
 
 
 def options_for(options):
-    fields(options, ("sample_seconds", "system", "interfaces", "services", "exports"))
-    if type(options["system"]) is not bool or type(options["sample_seconds"]) is not int or not (
+    if not isinstance(options, dict):
+        raise ValueError("config_type")
+    options = {"legacy_apt_view": False, **options}
+    fields(options, ("sample_seconds", "system", "interfaces", "services", "exports", "legacy_apt_view"))
+    if type(options["legacy_apt_view"]) is not bool or type(options["system"]) is not bool or (
+        type(options["sample_seconds"]) is not int
+    ) or not (
         0 <= options["sample_seconds"] <= 5
     ):
         raise ValueError("sampling")
@@ -77,6 +82,11 @@ def export_record(module, alias, spec, instant):
         observation = decode(raw)
         validate(observation, EXPORT_SCHEMAS[module])
         observed = timestamp(observation["observed_at"])
+        historical = ("last_success_at", "last_restore_success_at", "started_at", "finished_at", "scanned_at",
+                      "last_scrub_at")
+        if any(timestamp(observation["values"][key]) > observed + timedelta(minutes=5)
+               for key in historical if observation["values"].get(key) is not None):
+            raise ValueError("future_value")
         if observed > instant + timedelta(minutes=5):
             return record(module, alias, "error", "export", expected=expected, issues=("clock",))
         if (instant - observed).total_seconds() >= MAX_EXPORT_AGE:
@@ -168,7 +178,8 @@ def trim(report):
 
 
 def collect_v2(config, options, sample_state=None):
-    legacy, apt = collect(config, apt_details=True)
+    apt_config = config if options.get("legacy_apt_view") is True else {**config, "apt_codenames": []}
+    legacy, apt = collect(apt_config, apt_details=True)
     instant = timestamp(now())
     report = {key: legacy[key] for key in ("host_id", "report_id", "collected_at", "environment")}
     report.update(schema_version=2, legacy=legacy)

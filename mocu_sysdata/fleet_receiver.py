@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
 
+from . import debian_advisories
 from .contracts import ALIAS, EMAIL, SafeParser, decode, encode, fields, matches, now, path_value, timestamp
 from .fleet_contract import validate_report
 from .fleet_transport import MAX_MIME, fingerprint, private_config, unpack
@@ -22,10 +23,15 @@ UNKNOWN = {"not_available", "unsupported", "stale", "partial", "truncated", "err
 
 
 def config_for(config):
-    fields(config, ("recipient", "gpg_home", "retention_days", "hosts"))
+    if not isinstance(config, dict):
+        raise ValueError("config_type")
+    config = {"advisory_file": None, **config}
+    fields(config, ("recipient", "gpg_home", "retention_days", "hosts", "advisory_file"))
     if not matches(config["recipient"], EMAIL):
         raise ValueError("address")
     path_value(config["gpg_home"])
+    if config["advisory_file"] is not None:
+        path_value(config["advisory_file"])
     if type(config["retention_days"]) is not int or not 1 <= config["retention_days"] <= 365:
         raise ValueError("retention")
     hosts = config["hosts"]
@@ -100,6 +106,8 @@ ACTIONS = {
     "filesystem_growth": ("medium", "Review growth and schedule capacity work.", "Allows expansion before exhaustion."),
     "service_failed": ("high", "Review the permitted service diagnostics.", "Identifies the reason for service loss."),
     "service_state_mismatch": ("medium", "Compare effective service state with the configured target.", "Finds drift."),
+    "timer_overdue": ("medium", "Verify whether the expected timer triggered.", "Identifies a missed schedule."),
+    "network_unreachable": ("medium", "Check the approved target and local network path.", "Identifies connectivity loss."),
     "restart_observed": ("info", "Check whether this restart was planned.", "Clarifies the cause of the restart."),
     "restarts_increased": ("medium", "Investigate the service restart trend.", "Finds repeated failure."),
     "oom_observed": ("high", "Check memory demand and permitted resource limits.", "Reduces risk of further job loss."),
@@ -107,6 +115,7 @@ ACTIONS = {
     "backup_failed": ("high", "Inspect the backup job and validate a recovery point.", "Restores backup coverage."),
     "backup_overdue": ("high", "Check the job schedule and most recent successful backup.", "Identifies recovery gaps."),
     "security_update": ("high", "Review the applicable Debian advisory and plan the update.", "Reduces exposure."),
+    "advisory_match": ("high", "Review the distribution-specific Debian advisory and fix version.", "Reduces exposure."),
     "docker_unhealthy": ("high", "Check the affected container and its dependencies.", "Identifies service impact."),
     "docker_port_unverified": ("medium", "Verify Docker forwarding policy for the published port.", "Confirms protection."),
     "hardware_degraded": ("high", "Verify hardware health and backup availability.", "Protects against data loss."),
@@ -117,7 +126,7 @@ ACTIONS = {
 }
 
 
-def findings(report, earlier, host, policy, instant):
+def findings(report, earlier, host, policy, instant, advisories=None):
     result = []
     collected = timestamp(report["collected_at"])
 
@@ -175,6 +184,14 @@ def findings(report, earlier, host, policy, instant):
                 if expected.get("active_state") and values.get("active_state") not in (None, expected["active_state"]):
                     add("service_state_mismatch", module, alias,
                         {"expected": expected["active_state"], "observed": values["active_state"]})
+                previous_schedule = previous.get("next_trigger_at")
+                if values.get("active_state") == "active" and previous_schedule and (
+                    timestamp(previous_schedule) + timedelta(minutes=5) < collected
+                    and values.get("last_trigger_at") is not None
+                    and timestamp(values["last_trigger_at"]) < timestamp(previous_schedule)
+                ):
+                    add("timer_overdue", module, alias, {"scheduled_at": previous_schedule,
+                        "last_trigger_at": values["last_trigger_at"]}, uncertain=True, window=interval)
                 if values.get("health") == "unhealthy" or values.get("runtime") == "dead":
                     add("docker_unhealthy", module, alias, {"health": values["health"], "runtime": values["runtime"]})
                 uptime, old_uptime = values.get("uptime_seconds"), previous.get("uptime_seconds")
@@ -196,7 +213,9 @@ def findings(report, earlier, host, policy, instant):
                 last = values["last_success_at"]
                 if last is None:
                     add("unknown", module, alias, {"last_success_at": None}, uncertain=True)
-                elif (instant - timestamp(last)).total_seconds() > policy["backup_max_age_seconds"]:
+                elif (instant - timestamp(last)).total_seconds() > (
+                    expected["interval_seconds"] or policy["backup_max_age_seconds"]
+                ):
                     add("backup_overdue", module, alias, {"last_success_at": last})
             elif module == "ports" and values["docker_published"] is True:
                 firewall = report["modules"]["hardening"]["records"]
@@ -204,6 +223,9 @@ def findings(report, earlier, host, policy, instant):
                            row["values"]["docker_forward_filter_verified"] is True for row in firewall):
                     add("docker_port_unverified", module, alias, {"port": values["port"], "binding": values["binding"]},
                         uncertain=True)
+            elif module == "network_checks" and (values["dns_ok"] is False or values["reachable"] is False):
+                add("network_unreachable", module, alias, {"dns_ok": values["dns_ok"], "reachable": values["reachable"]},
+                    window=row["window_seconds"])
             elif module == "hardware" and (values["health"] == "failed" or values["raid_degraded"] is True):
                 add("hardware_degraded", module, alias, {"health": values["health"], "raid_degraded": values["raid_degraded"]})
             elif module == "certificates" and values["expires_at"]:
@@ -215,7 +237,9 @@ def findings(report, earlier, host, policy, instant):
                 add("image_findings", module, alias, {"fixable_critical": values["fixable_critical"],
                     "scanned_at": values["scanned_at"], "coverage_bp": values["scan_coverage_bp"]},
                     uncertain=values["scan_coverage_bp"] != 10000)
-            elif module in ("docker_storage", "storage_categories") and all(values[key] is True for key in (
+            elif module in ("docker_storage", "storage_categories") and (
+                module == "storage_categories" or values["referenced"] is False
+            ) and all(values[key] is True for key in (
                 "owner_approved_candidate", "backup_verified", "retention_met",
             )):
                 add("cleanup_review", module, alias, {"owner_approved_candidate": True})
@@ -247,6 +271,9 @@ def findings(report, earlier, host, policy, instant):
                          "hold": row["hold"]}, uncertain=apt["truncated"])
     elif apt["status"] != "not_configured":
         add("unknown", "apt", "packages", {"index_status": indexes["status"]}, uncertain=True)
+    if advisories is not None:
+        for match in debian_advisories.affected(report, advisories):
+            add("advisory_match", "apt", "packages", match, uncertain=apt["status"] != "ok")
     return result
 
 
@@ -254,13 +281,20 @@ def assess(db, config, instant):
     expire(db, instant, config["retention_days"])
     db.commit()
     results = []
+    advisories = None
+    advisory_file = config.get("advisory_file")
+    if advisory_file:
+        try:
+            advisories = debian_advisories.load(advisory_file, instant)
+        except (OSError, ValueError, RecursionError):
+            print("advisory_source_unavailable", file=sys.stderr)
     for host, profile in sorted(config["hosts"].items()):
         past = [decode(row[0]) for row in db.execute(
             "SELECT json FROM reports WHERE host=? AND at<=? ORDER BY at DESC, report_id DESC LIMIT 16",
             (host, instant.strftime("%Y-%m-%dT%H:%M:%SZ")),
         )]
         if past:
-            results.extend(findings(past[0], past[1:], host, profile, instant))
+            results.extend(findings(past[0], past[1:], host, profile, instant, advisories))
         else:
             severity, recommendation, benefit = ACTIONS["report_missing"]
             results.append({
@@ -273,6 +307,7 @@ def assess(db, config, instant):
     priority = {"high": 0, "medium": 1, "info": 2}
     results.sort(key=lambda result: (priority[result["severity"]], result["host_id"], result["module"], result["alias"]))
     return {"schema_version": 1, "assessed_at": instant.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "advisory_status": "not_configured" if not advisory_file else "ok" if advisories is not None else "not_available",
             "findings": results[:MAX_FINDINGS], "omitted": max(0, len(results) - MAX_FINDINGS)}
 
 

@@ -1,6 +1,68 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "MoCuSysDataCollector protected scalar exports v2",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/applications"
+    },
+    {
+      "$ref": "#/$defs/apt_indexes"
+    },
+    {
+      "$ref": "#/$defs/backups"
+    },
+    {
+      "$ref": "#/$defs/certificates"
+    },
+    {
+      "$ref": "#/$defs/debian_support"
+    },
+    {
+      "$ref": "#/$defs/disk"
+    },
+    {
+      "$ref": "#/$defs/docker_containers"
+    },
+    {
+      "$ref": "#/$defs/docker_engine"
+    },
+    {
+      "$ref": "#/$defs/docker_images"
+    },
+    {
+      "$ref": "#/$defs/docker_storage"
+    },
+    {
+      "$ref": "#/$defs/events"
+    },
+    {
+      "$ref": "#/$defs/hardening"
+    },
+    {
+      "$ref": "#/$defs/hardware"
+    },
+    {
+      "$ref": "#/$defs/interfaces"
+    },
+    {
+      "$ref": "#/$defs/network_checks"
+    },
+    {
+      "$ref": "#/$defs/ports"
+    },
+    {
+      "$ref": "#/$defs/services"
+    },
+    {
+      "$ref": "#/$defs/storage_categories"
+    },
+    {
+      "$ref": "#/$defs/swarm"
+    },
+    {
+      "$ref": "#/$defs/system"
+    }
+  ],
   "$defs": {
     "system": {
       "type": "object",
@@ -1118,6 +1180,14 @@
                 "null"
               ]
             },
+            "oom_kills": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
             "exit_status": {
               "type": [
                 "integer",
@@ -1208,6 +1278,14 @@
               "minimum": 0,
               "maximum": 9223372036854775807
             },
+            "cpu_period_us": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
             "memory_limit_bytes": {
               "type": [
                 "integer",
@@ -1223,6 +1301,18 @@
               ],
               "minimum": 0,
               "maximum": 9223372036854775807
+            },
+            "memory_limited": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "pids_limited": {
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "throttled_nsec": {
               "type": [
@@ -1368,6 +1458,7 @@
             "health",
             "restart_count",
             "oom_killed",
+            "oom_kills",
             "exit_status",
             "started_at",
             "finished_at",
@@ -1379,8 +1470,11 @@
             "rx_bytes",
             "tx_bytes",
             "cpu_quota_us",
+            "cpu_period_us",
             "memory_limit_bytes",
             "pid_limit",
+            "memory_limited",
+            "pids_limited",
             "throttled_nsec",
             "memory_pressure_bp",
             "privileged",
@@ -2364,67 +2458,5 @@
       ],
       "additionalProperties": false
     }
-  },
-  "anyOf": [
-    {
-      "$ref": "#/$defs/applications"
-    },
-    {
-      "$ref": "#/$defs/apt_indexes"
-    },
-    {
-      "$ref": "#/$defs/backups"
-    },
-    {
-      "$ref": "#/$defs/certificates"
-    },
-    {
-      "$ref": "#/$defs/debian_support"
-    },
-    {
-      "$ref": "#/$defs/disk"
-    },
-    {
-      "$ref": "#/$defs/docker_containers"
-    },
-    {
-      "$ref": "#/$defs/docker_engine"
-    },
-    {
-      "$ref": "#/$defs/docker_images"
-    },
-    {
-      "$ref": "#/$defs/docker_storage"
-    },
-    {
-      "$ref": "#/$defs/events"
-    },
-    {
-      "$ref": "#/$defs/hardening"
-    },
-    {
-      "$ref": "#/$defs/hardware"
-    },
-    {
-      "$ref": "#/$defs/interfaces"
-    },
-    {
-      "$ref": "#/$defs/network_checks"
-    },
-    {
-      "$ref": "#/$defs/ports"
-    },
-    {
-      "$ref": "#/$defs/services"
-    },
-    {
-      "$ref": "#/$defs/storage_categories"
-    },
-    {
-      "$ref": "#/$defs/swarm"
-    },
-    {
-      "$ref": "#/$defs/system"
-    }
-  ]
+  }
 }

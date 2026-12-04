@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "verified_at": "2026-12-01T04:30:00Z",
+  "rows": [
+    {
+      "release": "13",
+      "track": "base",
+      "arch": "amd64",
+      "package": "fixture",
+      "advisory": "DSA-123456-1",
+      "fixed_version": "2:1.0-1"
+    }
+  ]
+}

@@ -3280,6 +3280,14 @@
                           "null"
                         ]
                       },
+                      "oom_kills": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "maximum": 9223372036854775807
+                      },
                       "exit_status": {
                         "type": [
                           "integer",
@@ -3370,6 +3378,14 @@
                         "minimum": 0,
                         "maximum": 9223372036854775807
                       },
+                      "cpu_period_us": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "maximum": 9223372036854775807
+                      },
                       "memory_limit_bytes": {
                         "type": [
                           "integer",
@@ -3385,6 +3401,18 @@
                         ],
                         "minimum": 0,
                         "maximum": 9223372036854775807
+                      },
+                      "memory_limited": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "pids_limited": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
                       },
                       "throttled_nsec": {
                         "type": [
@@ -3530,6 +3558,7 @@
                       "health",
                       "restart_count",
                       "oom_killed",
+                      "oom_kills",
                       "exit_status",
                       "started_at",
                       "finished_at",
@@ -3541,8 +3570,11 @@
                       "rx_bytes",
                       "tx_bytes",
                       "cpu_quota_us",
+                      "cpu_period_us",
                       "memory_limit_bytes",
                       "pid_limit",
+                      "memory_limited",
+                      "pids_limited",
                       "throttled_nsec",
                       "memory_pressure_bp",
                       "privileged",
@@ -3611,6 +3643,14 @@
                           "null"
                         ]
                       },
+                      "oom_kills": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "maximum": 9223372036854775807
+                      },
                       "exit_status": {
                         "type": [
                           "integer",
@@ -3701,6 +3741,14 @@
                         "minimum": 0,
                         "maximum": 9223372036854775807
                       },
+                      "cpu_period_us": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "maximum": 9223372036854775807
+                      },
                       "memory_limit_bytes": {
                         "type": [
                           "integer",
@@ -3716,6 +3764,18 @@
                         ],
                         "minimum": 0,
                         "maximum": 9223372036854775807
+                      },
+                      "memory_limited": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "pids_limited": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
                       },
                       "throttled_nsec": {
                         "type": [
@@ -3861,6 +3921,7 @@
                       "health",
                       "restart_count",
                       "oom_killed",
+                      "oom_kills",
                       "exit_status",
                       "started_at",
                       "finished_at",
@@ -3872,8 +3933,11 @@
                       "rx_bytes",
                       "tx_bytes",
                       "cpu_quota_us",
+                      "cpu_period_us",
                       "memory_limit_bytes",
                       "pid_limit",
+                      "memory_limited",
+                      "pids_limited",
                       "throttled_nsec",
                       "memory_pressure_bp",
                       "privileged",

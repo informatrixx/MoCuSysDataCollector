@@ -18,6 +18,7 @@ LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=true
+InaccessiblePaths=-/etc/apt/auth.conf -/etc/apt/auth.conf.d
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

@@ -1,0 +1,22 @@
+[Unit]
+Description=Test the approved network target for fleet alias %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=mocu-export
+Group=mocu-fleet-report
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.fleet_sources network %i
+TimeoutStartSec=10
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/run/mocu-sysdata-collector/exports/network_checks
