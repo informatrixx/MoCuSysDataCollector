@@ -187,6 +187,10 @@ def values_for(module, values=None):
     return normalized
 
 
+def missing_expected_fields(values, expected):
+    return sorted(key for key, target in expected.items() if target is not None and values.get(key) is None)
+
+
 def record(module, alias, status, source, *, at=None, window=None, values=None, expected=None, issues=()):
     return {
         "alias": alias, "status": status, "source": source, "observed_at": at, "window_seconds": window,

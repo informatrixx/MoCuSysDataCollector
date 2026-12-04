@@ -9,12 +9,13 @@ from datetime import timedelta
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mocu_sysdata import fleet, fleet_contract as contract, fleet_receiver as receiver, fleet_transport as transport
 from mocu_sysdata import debian_advisories, fleet_sources, metrics, sampling
 from mocu_sysdata.collectors import collect
-from mocu_sysdata.contracts import decode, encode, now, timestamp
+from mocu_sysdata.contracts import decode, encode, now, protected_file, timestamp
 
 SOURCE_DIR = Path(__file__).resolve().parent.parent
 PROFILE = decode((SOURCE_DIR / "examples/config.sandbox.json").read_bytes())
@@ -32,8 +33,12 @@ def report_at(at=TIME):
     }
 
 
-def measured(report, module, alias, **values):
-    row = contract.record(module, alias, "ok", "export", at=report["collected_at"], window=30, values=values)
+def measured(report, module, alias, *, at=None, expected=None, **values):
+    source = {"apt_indexes": "apt", "services": "systemd"}.get(
+        module, "kernel" if module in contract.NATIVE else "export",
+    )
+    row = contract.record(module, alias, "ok", source, at=at or report["collected_at"],
+                          window=30, values=values, expected=expected)
     report["modules"][module] = contract.section([row])
 
 
@@ -135,10 +140,11 @@ class FleetContractTests(unittest.TestCase):
         evidence = {"indexes": [{"codename": "trixie-security", "date": TIME, "valid_until": TIME, "security": True}],
                     "unproven_installed_count": 2}
         with patch.object(fleet, "run_worker", return_value=[False]):
-            record, = fleet.apt_records(report["legacy"], evidence, timestamp(TIME))
+            record, coverage = fleet.apt_records(report["legacy"], evidence, timestamp(TIME))
             self.assertEqual(record["issues"], ["clock"])
+            self.assertEqual(coverage["status"], "partial")
         with patch.object(fleet, "run_worker", return_value=[True]):
-            record, = fleet.apt_records(report["legacy"], evidence, timestamp(TIME))
+            record, coverage = fleet.apt_records(report["legacy"], evidence, timestamp(TIME))
             self.assertEqual(record["status"], "stale")
             self.assertEqual(record["values"]["unproven_installed_count"], 2)
 
@@ -175,6 +181,33 @@ class FleetContractTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "partial")
         self.assertIn("incomplete", rows[0]["issues"])
 
+    def test_cpu_coverage_uses_valid_values_and_reports_resets(self):
+        instant = timestamp(TIME)
+        for scenario, valid, reset in (("one", 1, False), ("all", 96, False), ("none", 0, False),
+                                       ("reset", 96, True)):
+            with self.subTest(scenario=scenario):
+                samples = [
+                    {"at": stamp(instant - timedelta(minutes=15 * (95 - index))),
+                     "cpu_bp": index if index < valid else None,
+                     "uptime": index if not reset or index < 95 else 0, "interfaces": {}}
+                    for index in range(96)
+                ]
+                current = contract.record("system", "system", "ok", "kernel", at=TIME, window=2,
+                                          values={"cpu_busy_bp": 500})
+                with patch.object(sampling, "read_samples", return_value=samples):
+                    rows, _ = sampling.summarize(None, instant, [current], [])
+                current, = rows
+                self.assertEqual(current["values"]["cpu_samples"], valid)
+                self.assertEqual("incomplete" in current["issues"], valid < 96)
+                self.assertEqual("counter_reset" in current["issues"], reset)
+                self.assertEqual(current["status"], "partial" if valid < 96 or reset else "ok")
+                self.assertEqual(current["window_seconds"], 900 * (valid - 1) if valid else 2)
+                self.assertEqual(current["values"]["cpu_mean_bp"], round((valid - 1) / 2) if valid else None)
+
+
+def stamp(instant):
+    return instant.strftime("%Y-%m-%dT%H:%M:%SZ")
+
 
 class ReceiverTests(unittest.TestCase):
     def profile(self):
@@ -193,7 +226,7 @@ class ReceiverTests(unittest.TestCase):
         measured(current, "backups", "nightly", outcome="failure", last_success_at="2026-11-20T04:30:00Z")
         measured(current, "ports", "web", port=443, docker_published=True, binding="all")
         measured(current, "apt_indexes", "archive-01", security=True, clock_synchronized=True,
-                 date=TIME, valid_until="2026-12-03T04:30:00Z")
+                 date=TIME, valid_until="2026-12-03T04:30:00Z", unproven_installed_count=0)
         current["legacy"]["apt"].update(status="ok", index_updated_at=TIME, packages=[{
             "package": "fixture", "arch": "amd64", "installed": "1:2.0-1", "candidate": "2:1.0-1",
             "hold": True, "security_versions": ["2:1.0-1", "0:2.0-2"],
@@ -222,6 +255,99 @@ class ReceiverTests(unittest.TestCase):
         self.assertTrue(any(row["module"] == "apt" and row["code"] == "unknown" for row in finding))
         self.assertFalse(any(row["code"] == "security_update" for row in finding))
 
+    def test_missing_expected_runtime_reported_without_inventing_drift(self):
+        instant = timestamp(TIME)
+        with tempfile.TemporaryDirectory() as directory, patch.object(fleet, "EXPORT_ROOT", Path(directory)):
+            module, alias = "docker_containers", "svc-01"
+            fleet.export_path(module, alias).parent.mkdir()
+            spec = {"uid": os.geteuid(), "expected": {"runtime": "running"}}
+            report = report_at()
+            for value, expected_status, expected_code in (
+                (None, "partial", "unknown"), ("running", "ok", None), ("stopped", "ok", "settings_drift"),
+            ):
+                with self.subTest(runtime=value):
+                    fleet.publish(module, alias, {"observed_at": TIME, "window_seconds": 0,
+                                                 "values": {"memory_bytes": 32, "runtime": value}})
+                    row = fleet.export_record(module, alias, spec, instant)
+                    self.assertEqual(row["status"], expected_status)
+                    self.assertEqual(row["values"]["runtime"], value)
+                    # Previously collected v2 payloads can still report incomplete rows as ok.
+                    row["status"] = "ok"
+                    report["modules"][module] = contract.section([row])
+                    matches = [item for item in receiver.findings(
+                        report, [], "pilot-01", self.profile()["hosts"]["pilot-01"], instant,
+                    ) if item["alias"] == alias]
+                    self.assertEqual([item["code"] for item in matches], [expected_code] if expected_code else [])
+                    if value is None:
+                        self.assertEqual(matches[0]["evidence"]["missing_fields"], ["runtime"])
+
+    def test_apt_newer_versions_with_independent_coverage_and_truncation(self):
+        instant = timestamp(TIME)
+        evidence = {"indexes": [{"codename": "trixie-security", "date": TIME, "security": True,
+                                 "valid_until": "2026-12-03T04:30:00Z"}], "unproven_installed_count": 1}
+        report = report_at()
+        apt = report["legacy"]["apt"]
+        row = {"package": "fixture", "arch": "amd64", "installed": None, "candidate": "2.0",
+               "security_versions": ["2.0"], "hold": False}
+        apt.update(status="ok", index_updated_at=TIME, packages=[row])
+        with patch.object(fleet, "run_worker", return_value=[True]):
+            records = fleet.apt_records(report["legacy"], evidence, instant)
+        report["modules"]["apt_indexes"] = contract.section(records)
+        self.assertEqual(report["modules"]["apt_indexes"]["status"], "partial")
+        for installed, versions, truncated, expected_versions in (
+            (None, ["2.0"], False, []),
+            ("1:2.0-1", ["0:9.0-9", "1:2.0-1", "2:1.0-1"], False, ["2:1.0-1"]),
+            ("1:2.0-1", ["0:9.0-9", "1:2.0-1"], True, []),
+        ):
+            with self.subTest(installed=installed, truncated=truncated):
+                row.update(installed=installed, security_versions=versions)
+                apt["truncated"] = truncated
+                findings = receiver.findings(report, [], "pilot-01", self.profile()["hosts"]["pilot-01"], instant)
+                gap, = [item for item in findings if item["module"] == "apt" and item["code"] == "unknown"]
+                self.assertTrue(gap["evidence"]["updated_index_evidence"])
+                self.assertEqual(gap["evidence"]["unproven_installed_count"], 1)
+                self.assertEqual(gap["evidence"]["rows_without_verified_installed"], int(installed is None))
+                updates = [item for item in findings if item["code"] == "security_update"]
+                self.assertEqual([version for item in updates for version in item["evidence"]["security_versions"]],
+                                 expected_versions)
+        apt.update(packages=[], truncated=True)
+        measured(report, "apt_indexes", "archive-01", security=True, clock_synchronized=True, date=TIME,
+                 valid_until="2026-12-03T04:30:00Z", unproven_installed_count=0)
+        findings = receiver.findings(report, [], "pilot-01", self.profile()["hosts"]["pilot-01"], instant)
+        self.assertTrue(any(item["evidence"].get("packages_truncated") is True for item in findings))
+
+    def test_export_freshness_reassessed_and_findings_keep_the_observed_time(self):
+        instant = timestamp(TIME)
+        observed_at = stamp(instant - timedelta(hours=35))
+        report = report_at()
+        measured(report, "hardening", "ssh-01", at=observed_at, ssh_password_login=True,
+                 expected={"ssh_password_login": False})
+        policy = self.profile()["hosts"]["pilot-01"]
+        fresh, = receiver.findings(report, [], "pilot-01", policy, instant)
+        self.assertEqual(fresh["uncertainty"], "observed")
+        self.assertEqual(fresh["observed_at"], observed_at)
+        findings = receiver.findings(report, [], "pilot-01", policy, instant + timedelta(hours=2))
+        self.assertEqual({item["code"] for item in findings}, {"settings_drift", "unknown"})
+        self.assertTrue(all(item["observed_at"] == observed_at and item["window_seconds"] == 30
+                            and item["uncertainty"] == "partial_or_projected" for item in findings))
+
+    def test_trend_uses_distinct_observations_and_actual_intervals(self):
+        instant = timestamp(TIME)
+        report = report_at()
+        emailed_copy = report_at(stamp(instant - timedelta(hours=1)))
+        old = report_at(stamp(instant - timedelta(hours=13)))
+        observed_at = stamp(instant - timedelta(hours=2))
+        measured(report, "docker_containers", "svc-01", at=observed_at, restart_count=5)
+        measured(emailed_copy, "docker_containers", "svc-01", at=observed_at, restart_count=5)
+        measured(old, "docker_containers", "svc-01", at=stamp(instant - timedelta(hours=14)), restart_count=2)
+        policy = self.profile()["hosts"]["pilot-01"]
+        self.assertEqual(receiver.findings(report, [emailed_copy], "pilot-01", policy, instant), [])
+        growth, = receiver.findings(report, [emailed_copy, old], "pilot-01", policy, instant)
+        self.assertEqual(growth["code"], "restarts_increased")
+        self.assertEqual(growth["observed_at"], observed_at)
+        self.assertEqual(growth["window_seconds"], 12 * 3600)
+        self.assertEqual(growth["evidence"]["delta"], 3)
+
     def test_advisory_track_does_not_apply_base_policy_to_backports(self):
         report = report_at()
         report["legacy"]["os"]["version_id"] = "13"
@@ -248,6 +374,47 @@ class ReceiverTests(unittest.TestCase):
 
 
 class SafeSourceTests(unittest.TestCase):
+    def test_temperature_uses_bounded_live_bytes_and_keeps_file_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hwmon = root / "devices" / "hwmon0"
+            hwmon.mkdir(parents=True)
+            attribute = hwmon / "temp1_input"
+            attribute.write_text("42000\n")
+            inode = attribute.stat().st_ino
+            actual_fstat = os.fstat
+
+            def reported_page_size(fd):
+                info = actual_fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_ino == inode:
+                    return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid, st_size=65536)
+                return info
+
+            def as_owner(path, uid, limit, **kwargs):
+                self.assertEqual(uid, 0)
+                return protected_file(path, os.geteuid(), limit, **kwargs)
+
+            with patch.object(fleet_sources, "HWMON", root / "devices"), patch.object(
+                fleet_sources, "SYSFS_DEVICES", root / "devices",
+            ), patch.object(os, "fstat", side_effect=reported_page_size), patch.object(
+                fleet_sources, "protected_file", side_effect=as_owner,
+            ) as read:
+                self.assertEqual(fleet_sources.kernel_hardware("hwmon0", "temp1"),
+                                 {"temperature_millicelsius": 42000})
+                self.assertRaises(ValueError, protected_file, attribute, os.geteuid(), 128)
+                attribute.write_text(" " * 128 + "42000\n")
+                self.assertEqual(fleet_sources.kernel_hardware("hwmon0", "temp1"), {})
+                attribute.unlink()
+                os.mkfifo(attribute)
+                self.assertEqual(fleet_sources.kernel_hardware("hwmon0", "temp1"), {})
+                attribute.unlink()
+                outside = root / "temp1_input"
+                outside.write_text("42000\n")
+                attribute.symlink_to(outside)
+                read.reset_mock()
+                self.assertEqual(fleet_sources.kernel_hardware("hwmon0", "temp1"), {})
+                read.assert_not_called()
+
     def test_docker_reads_only_scalar_cgroup_files(self):
         cgroup = {
             "memory.current": b"32\n", "memory.max": b"max\n", "pids.current": b"2\n",

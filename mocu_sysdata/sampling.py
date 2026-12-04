@@ -83,13 +83,18 @@ def summarize(directory, instant, system, interfaces):
     )
     if system and rows:
         row = system[0]
-        counts = [old["cpu_bp"] for old in rows if old["cpu_bp"] is not None]
+        cpu_samples = [(observed, old["cpu_bp"]) for observed, old in zip(instants, rows)
+                       if old["cpu_bp"] is not None]
+        counts = [value for _, value in cpu_samples]
+        row["values"]["cpu_samples"] = len(counts)
+        if len(counts) != len(rows) and "incomplete" not in row["issues"]:
+            row["issues"].append("incomplete")
         if counts:
-            row["values"].update(cpu_samples=len(counts), cpu_min_bp=min(counts),
-                                 cpu_max_bp=max(counts), cpu_mean_bp=round(sum(counts) / len(counts)))
-            row["window_seconds"] = int((instant - instants[0]).total_seconds())
+            row["values"].update(cpu_min_bp=min(counts), cpu_max_bp=max(counts),
+                                 cpu_mean_bp=round(sum(counts) / len(counts)))
+            row["window_seconds"] = int((cpu_samples[-1][0] - cpu_samples[0][0]).total_seconds())
         uptimes = [old["uptime"] for old in rows if old["uptime"] is not None]
-        if any(later < earlier for earlier, later in zip(uptimes, uptimes[1:])):
+        if "counter_reset" not in row["issues"] and any(later < earlier for earlier, later in zip(uptimes, uptimes[1:])):
             row["issues"].append("counter_reset")
     for row in interfaces:
         if row["status"] != "ok" or incomplete:

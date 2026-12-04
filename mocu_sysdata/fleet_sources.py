@@ -11,6 +11,7 @@ from .fleet import publish
 
 CGROUP = Path("/sys/fs/cgroup/system.slice")
 HWMON = Path("/sys/class/hwmon")
+SYSFS_DEVICES = Path("/sys/devices")
 BLOCK = Path("/sys/block")
 NET_PROFILE = Path("/etc/mocu-sysdata-collector/network-checks.json")
 
@@ -78,10 +79,11 @@ def kernel_hardware(sensor=None, temperature_channel=None, raid=None):
         if not matches(sensor, r"hwmon[0-9]{1,3}") or not matches(temperature_channel, r"temp[0-9]{1,3}"):
             raise ValueError("temperature_input")
         try:
-            path = (HWMON / sensor / (temperature_channel + "_input")).resolve(strict=True)
-            if not path.is_relative_to(Path("/sys/devices")):
+            attribute = temperature_channel + "_input"
+            path = (HWMON / sensor / attribute).resolve(strict=True)
+            if not path.is_relative_to(SYSFS_DEVICES) or path.name != attribute:
                 raise ValueError("sysfs_scope")
-            raw = protected_file(path, 0, 128).decode("ascii").strip()
+            raw = protected_file(path, 0, 128, check_metadata_size=False).decode("ascii").strip()
             if matches(raw, r"-?[0-9]{1,6}") and -50000 <= int(raw) <= 200000:
                 values["temperature_millicelsius"] = int(raw)
         except (OSError, ValueError):

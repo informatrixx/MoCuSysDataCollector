@@ -102,8 +102,12 @@ def path_value(value):
     return value
 
 
-def protected_file(path, uid, limit=MAX_INPUT, *, read=True, protect_parents=True):
-    """Use directory descriptors so a link swap cannot redirect a trusted read."""
+def protected_file(path, uid, limit=MAX_INPUT, *, read=True, protect_parents=True, check_metadata_size=True):
+    """Open a protected file by descriptor and cap the bytes read.
+
+    Only selected sysfs attributes use the byte limit alone because the kernel
+    can report a page size for scalar values.
+    """
     parts = Path(path_value(str(path))).parts
     if len(parts) < 2:
         raise ValueError("file_path")
@@ -125,7 +129,7 @@ def protected_file(path, uid, limit=MAX_INPUT, *, read=True, protect_parents=Tru
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
                 raise ValueError("file_permissions")
-            if info.st_size > limit:
+            if check_metadata_size and info.st_size > limit:
                 raise ValueError("file_size")
             if not read:
                 return None

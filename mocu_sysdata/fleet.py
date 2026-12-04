@@ -11,7 +11,7 @@ from .contracts import (
 )
 from .fleet_contract import (
     EXPORT_SCHEMAS, MAX_EXPORT_AGE, MAX_EXPORTS, MAX_REPORT, MAX_ROWS, METRICS, NATIVE, SYSTEM_STATES,
-    record, section, validate_report, values_for,
+    missing_expected_fields, record, section, validate_report, values_for,
 )
 from .mail import atomic_write
 
@@ -93,6 +93,8 @@ def export_record(module, alias, spec, instant):
             status, issues = "stale", ("expired",)
         elif not any(value is not None for value in observation["values"].values()):
             status, issues = "unsupported", ("unsupported",)
+        elif missing_expected_fields(observation["values"], expected or {}):
+            status, issues = "partial", ("incomplete",)
         else:
             status, issues = "ok", ()
         return record(module, alias, status, "export", at=observation["observed_at"],
@@ -152,8 +154,12 @@ def apt_records(report, evidence, instant):
         # Keep suite names in v1. V2 uses stable limits and archive aliases for all records.
         rows.append(record("apt_indexes", f"archive-{len(rows) + 1:02d}", status, "apt",
                            at=report["collected_at"], values=values, issues=issues))
-    if apt["status"] == "partial":
-        rows.append(record("apt_indexes", "coverage", "partial", "apt", issues=("incomplete",)))
+    if apt["status"] == "partial" or apt["truncated"] or evidence["unproven_installed_count"] != 0 or any(
+        row["installed"] is None for row in apt["packages"]
+    ):
+        rows.append(record("apt_indexes", "coverage", "partial", "apt", at=report["collected_at"],
+                           values={"unproven_installed_count": evidence["unproven_installed_count"]},
+                           issues=("incomplete",)))
     return rows
 
 

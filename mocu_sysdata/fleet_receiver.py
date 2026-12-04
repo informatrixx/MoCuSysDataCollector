@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import debian_advisories
 from .contracts import ALIAS, EMAIL, SafeParser, decode, encode, fields, matches, now, path_value, timestamp
-from .fleet_contract import validate_report
+from .fleet_contract import MAX_EXPORT_AGE, missing_expected_fields, validate_report
 from .fleet_transport import MAX_MIME, fingerprint, private_config, unpack
 from .mail import state_directory
 
@@ -144,17 +144,30 @@ ACTIONS = {
 }
 
 
+def expired_export(row, instant):
+    observed_at = row["observed_at"]
+    return row["source"] == "export" and observed_at is not None and (
+        instant - timestamp(observed_at)
+    ).total_seconds() >= MAX_EXPORT_AGE
+
+
 def findings(report, earlier, host, policy, instant, advisories=None):
     result = []
     collected = timestamp(report["collected_at"])
     limits = policy.get("limits", DEFAULT_LIMITS)
     delayed = (instant - collected).total_seconds() > policy["expected_interval_seconds"]
 
-    def add(code, module, alias, evidence, *, uncertain=False, window=None):
+    def add(code, module, alias, evidence, *, uncertain=False, window=None, row=None):
         severity, recommendation, benefit = ACTIONS[code]
+        observed_at = report["collected_at"]
+        if row is not None:
+            observed_at = row["observed_at"]
+            if window is None:
+                window = row["window_seconds"]
+            uncertain = uncertain or row["status"] != "ok" or expired_export(row, instant)
         result.append({
             "code": code, "severity": severity, "host_id": host, "module": module, "alias": alias,
-            "evidence": evidence, "observed_at": report["collected_at"], "window_seconds": window,
+            "evidence": evidence, "observed_at": observed_at, "window_seconds": window,
             "uncertainty": "partial_or_projected" if uncertain or delayed else "observed",
             "recommendation": recommendation, "benefit": benefit,
             "risk": "Changes can affect availability or recovery.",
@@ -164,134 +177,162 @@ def findings(report, earlier, host, policy, instant, advisories=None):
     if delayed:
         add("report_missing", "delivery", host, {"last_received_report_at": report["collected_at"]}, uncertain=True)
 
-    def prior(module, alias):
+    def prior(module, current_row):
+        if current_row["observed_at"] is None or current_row["status"] == "stale" or expired_export(current_row, instant):
+            return {}, None
+        observed = timestamp(current_row["observed_at"])
+        latest = None
         for old in earlier:
-            interval = (collected - timestamp(old["collected_at"])).total_seconds()
-            if interval < 3600:
-                continue
             for row in old["modules"][module]["records"]:
-                if row["alias"] == alias and row["status"] == "ok":
-                    return row["values"], int(interval)
-        return {}, None
+                if (row["alias"] != current_row["alias"] or row["source"] != current_row["source"]
+                        or row["status"] != "ok" or row["observed_at"] is None):
+                    continue
+                earlier_time = timestamp(row["observed_at"])
+                if observed - earlier_time >= timedelta(hours=1) and (latest is None or earlier_time > latest[0]):
+                    latest = earlier_time, row["values"]
+        return ({}, None) if latest is None else (latest[1], int((observed - latest[0]).total_seconds()))
 
     for module, group in report["modules"].items():
         if group["status"] in UNKNOWN or group["omitted"]:
             add("unknown", module, module.replace("_", "-"), {"status": group["status"], "omitted": group["omitted"]},
                 uncertain=True)
         for row in group["records"]:
-            if row["status"] not in ("ok", "partial"):
-                continue
             values, alias = row["values"], row["alias"]
             expected = row["expected"]
-            previous, interval = prior(module, alias)
+
+            def add_row(code, evidence, *, uncertain=False, window=None):
+                add(code, module, alias, evidence, uncertain=uncertain, window=window, row=row)
+
+            missing = missing_expected_fields(values, expected)
+            if missing:
+                add_row("unknown", {"missing_fields": missing}, uncertain=True)
+            if row["status"] not in ("ok", "partial", "stale"):
+                continue
+            stale = row["status"] == "stale" or expired_export(row, instant)
+            if stale:
+                add_row("unknown", {"status": "stale", "source": row["source"]}, uncertain=True)
+            previous, interval = prior(module, row)
             if module == "disk":
                 total, available = values["total_bytes"], values["available_bytes"]
                 if total and available is not None:
                     if (total - available) * 10000 >= total * limits["disk_used_bp"]:
-                        add("filesystem_pressure", module, alias, {"available_bytes": available, "total_bytes": total})
+                        add_row("filesystem_pressure", {"available_bytes": available, "total_bytes": total})
                     prior_free = previous.get("available_bytes")
                     if interval and interval >= 21600 and previous.get("total_bytes") == total and (
                         prior_free is not None and prior_free > available
                     ):
                         remaining_seconds = available * interval // (prior_free - available)
                         if remaining_seconds <= limits["disk_growth_days"] * 86400:
-                            add("filesystem_growth", module, alias, {"remaining_seconds": remaining_seconds,
+                            add_row("filesystem_growth", {"remaining_seconds": remaining_seconds,
                                 "available_bytes": available, "previous_available_bytes": prior_free},
                                 uncertain=True, window=interval)
             elif module in ("system", "services", "events", "docker_containers"):
                 if values.get("active_state") == "failed":
-                    add("service_failed", module, alias, {"exit_status": values["exit_status"]})
+                    add_row("service_failed", {"exit_status": values["exit_status"]})
                 if expected.get("active_state") and values.get("active_state") not in (None, expected["active_state"]):
-                    add("service_state_mismatch", module, alias,
+                    add_row("service_state_mismatch",
                         {"expected": expected["active_state"], "observed": values["active_state"]})
                 previous_schedule = previous.get("next_trigger_at")
                 if values.get("active_state") == "active" and previous_schedule and (
-                    timestamp(previous_schedule) + timedelta(minutes=5) < collected
+                    timestamp(previous_schedule) + timedelta(minutes=5) < timestamp(row["observed_at"])
                     and values.get("last_trigger_at") is not None
                     and timestamp(values["last_trigger_at"]) < timestamp(previous_schedule)
                 ):
-                    add("timer_overdue", module, alias, {"scheduled_at": previous_schedule,
+                    add_row("timer_overdue", {"scheduled_at": previous_schedule,
                         "last_trigger_at": values["last_trigger_at"]}, uncertain=True, window=interval)
                 if values.get("health") == "unhealthy" or values.get("runtime") == "dead":
-                    add("docker_unhealthy", module, alias, {"health": values["health"], "runtime": values["runtime"]})
+                    add_row("docker_unhealthy", {"health": values["health"], "runtime": values["runtime"]})
                 uptime, old_uptime = values.get("uptime_seconds"), previous.get("uptime_seconds")
                 if uptime is not None and old_uptime is not None and interval and uptime + 300 < old_uptime + interval:
-                    add("restart_observed", module, alias, {"uptime_seconds": uptime}, uncertain=True, window=interval)
+                    add_row("restart_observed", {"uptime_seconds": uptime}, uncertain=True, window=interval)
                 for key, code in (("restart_count", "restarts_increased"), ("oom_kills", "oom_observed")):
                     measured, last = values.get(key), previous.get(key)
                     if measured is not None and last is not None and measured > last:
-                        add(code, module, alias, {"delta": measured - last}, window=interval)
+                        add_row(code, {"delta": measured - last}, window=interval)
                 if values.get("oom_killed") is True:
-                    add("oom_observed", module, alias, {"oom_killed": True})
+                    add_row("oom_observed", {"oom_killed": True})
                 if module == "events":
                     events = {key: value for key, value in values.items() if isinstance(value, int) and value > 0}
                     if events:
-                        add("events_observed", module, alias, events, window=row["window_seconds"])
+                        add_row("events_observed", events, window=row["window_seconds"])
             elif module == "backups":
                 if values["outcome"] == "failure":
-                    add("backup_failed", module, alias, {"outcome": "failure"}, window=row["window_seconds"])
+                    add_row("backup_failed", {"outcome": "failure"}, window=row["window_seconds"])
                 if values["integrity"] == "failure":
-                    add("backup_integrity_failed", module, alias, {"integrity": "failure"}, window=row["window_seconds"])
+                    add_row("backup_integrity_failed", {"integrity": "failure"}, window=row["window_seconds"])
                 last = values["last_success_at"]
                 if last is None:
-                    add("unknown", module, alias, {"last_success_at": None}, uncertain=True)
+                    add_row("unknown", {"last_success_at": None}, uncertain=True)
                 elif (instant - timestamp(last)).total_seconds() > (
                     expected["interval_seconds"] or policy["backup_max_age_seconds"]
                 ):
-                    add("backup_overdue", module, alias, {"last_success_at": last})
+                    add_row("backup_overdue", {"last_success_at": last})
             elif module == "ports" and values["docker_published"] is True:
                 firewall = report["modules"]["hardening"]["records"]
-                if not any(row["alias"] == alias and row["status"] == "ok" and
-                           row["values"]["docker_forward_filter_verified"] is True for row in firewall):
-                    add("docker_port_unverified", module, alias, {"port": values["port"], "binding": values["binding"]},
+                if not any(proof["alias"] == alias and proof["status"] == "ok" and not expired_export(proof, instant)
+                           and proof["values"]["docker_forward_filter_verified"] is True for proof in firewall):
+                    add_row("docker_port_unverified", {"port": values["port"], "binding": values["binding"]},
                         uncertain=True)
             elif module == "network_checks" and (values["dns_ok"] is False or values["reachable"] is False):
-                add("network_unreachable", module, alias, {"dns_ok": values["dns_ok"], "reachable": values["reachable"]},
+                add_row("network_unreachable", {"dns_ok": values["dns_ok"], "reachable": values["reachable"]},
                     window=row["window_seconds"])
             elif module == "hardware" and (values["health"] == "failed" or values["raid_degraded"] is True):
-                add("hardware_degraded", module, alias, {"health": values["health"], "raid_degraded": values["raid_degraded"]})
+                add_row("hardware_degraded", {"health": values["health"], "raid_degraded": values["raid_degraded"]})
             elif module == "certificates" and values["expires_at"]:
                 if timestamp(values["expires_at"]) - instant <= timedelta(days=limits["certificate_days"]):
-                    add("certificate_expiry", module, alias, {"expires_at": values["expires_at"]})
+                    add_row("certificate_expiry", {"expires_at": values["expires_at"]})
             elif module == "debian_support" and values["support_until"]:
                 if timestamp(values["support_until"]) - instant <= timedelta(days=limits["support_days"]):
-                    add("support_deadline", module, alias, {"support_until": values["support_until"]})
+                    add_row("support_deadline", {"support_until": values["support_until"]})
             elif module == "applications" and (values["healthy"] is False or values["replication_ok"] is False):
-                add("application_unhealthy", module, alias,
+                add_row("application_unhealthy",
                     {"healthy": values["healthy"], "replication_ok": values["replication_ok"]})
             elif module == "docker_images" and values["fixable_critical"] and values["scanned_at"] and (
                 timedelta(0) <= instant - timestamp(values["scanned_at"]) <= timedelta(hours=36)
             ):
-                add("image_findings", module, alias, {"fixable_critical": values["fixable_critical"],
+                add_row("image_findings", {"fixable_critical": values["fixable_critical"],
                     "scanned_at": values["scanned_at"], "coverage_bp": values["scan_coverage_bp"]},
                     uncertain=values["scan_coverage_bp"] != 10000)
-            elif module in ("docker_storage", "storage_categories") and (
+            elif not stale and module in ("docker_storage", "storage_categories") and (
                 module == "storage_categories" or values["referenced"] is False
             ) and all(values[key] is True for key in (
                 "owner_approved_candidate", "backup_verified", "retention_met",
             )):
-                add("cleanup_review", module, alias, {"owner_approved_candidate": True})
+                add_row("cleanup_review", {"owner_approved_candidate": True})
             if module in ("hardening", "docker_engine", "docker_containers", "ports"):
                 drift = {key: {"expected": value, "observed": values[key]} for key, value in expected.items()
                          if value is not None and values[key] is not None and value != values[key]}
                 if drift:
-                    add("settings_drift", module, alias, drift)
+                    add_row("settings_drift", drift)
 
     if report["legacy"]["reboot"]["marker_present"] is True:
         add("restart_pending", "reboot", host, {"marker_present": True})
-    elif any(row["status"] == "ok" and row["values"]["restart_pending"] is True
-             for row in report["modules"]["debian_support"]["records"]):
-        add("restart_pending", "debian_support", host, {"restart_pending": True})
+    else:
+        hint = next((row for row in report["modules"]["debian_support"]["records"]
+                     if row["status"] == "ok" and row["values"]["restart_pending"] is True
+                     and not expired_export(row, instant)), None)
+        if hint is not None:
+            add("restart_pending", "debian_support", hint["alias"], {"restart_pending": True}, row=hint)
     apt = report["legacy"]["apt"]
     indexes = report["modules"]["apt_indexes"]
+    archives = [row for row in indexes["records"] if row["values"]["security"] is not None]
     updated = timestamp(apt["index_updated_at"]) if apt["index_updated_at"] is not None else None
-    if apt["status"] == "ok" and indexes["status"] == "ok" and any(
-        row["status"] == "ok" and row["values"]["security"] is True
-        and row["values"]["clock_synchronized"] is True and row["values"]["valid_until"] is not None
-        and timestamp(row["values"]["valid_until"]) > instant for row in indexes["records"]
-    ) and updated is not None and (
-        timedelta(0) <= instant - updated < timedelta(hours=48)
-    ):
+    valid_security = any(
+        values["security"] is True and values["clock_synchronized"] is True
+        and values["valid_until"] is not None and timestamp(values["valid_until"]) > instant
+        for values in (row["values"] for row in archives)
+    )
+    indexes_current = (
+        apt["status"] == "ok" and indexes["status"] in ("ok", "partial") and not indexes["omitted"]
+        and valid_security and all(row["status"] == "ok" for row in archives)
+        and updated is not None and timedelta(0) <= instant - updated < timedelta(hours=48)
+    )
+    unproven_counts = [row["values"]["unproven_installed_count"] for row in indexes["records"]
+                       if row["values"]["unproven_installed_count"] is not None]
+    unproven = max(unproven_counts, default=None)
+    missing_versions = sum(row["installed"] is None for row in apt["packages"])
+    coverage_gaps = apt["truncated"] or missing_versions > 0 or unproven != 0
+    if indexes_current:
         import apt_pkg
         apt_pkg.init_system()
         for row in apt["packages"]:
@@ -301,9 +342,15 @@ def findings(report, earlier, host, policy, instant, advisories=None):
                 if newer:
                     add("security_update", "apt", "packages",
                         {"package": row["package"], "installed": installed, "security_versions": newer,
-                         "hold": row["hold"]}, uncertain=apt["truncated"])
-    elif apt["status"] != "not_configured":
-        add("unknown", "apt", "packages", {"index_status": indexes["status"]}, uncertain=True)
+                         "hold": row["hold"]}, uncertain=coverage_gaps)
+    if apt["status"] != "not_configured" and (not indexes_current or coverage_gaps):
+        add("unknown", "apt", "packages", {
+            "index_status": indexes["status"],
+            "updated_index_evidence": indexes_current,
+            "unproven_installed_count": unproven,
+            "rows_without_verified_installed": missing_versions,
+            "packages_truncated": apt["truncated"],
+        }, uncertain=True)
     if advisories is not None:
         for match in debian_advisories.affected(report, advisories):
             add("advisory_match", "apt", "packages", match, uncertain=apt["status"] != "ok")
