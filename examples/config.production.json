@@ -1,0 +1,12 @@
+{
+  "environment": "production",
+  "host_id": "pilot-01",
+  "sender": "collector-pilot-01@example.invalid",
+  "recipient": "maintenance@example.invalid",
+  "apt_codenames": ["trixie", "trixie-security", "trixie-updates"],
+  "apt_success": null,
+  "reboot_marker": null,
+  "filesystems": { "system": "/" },
+  "backup": {},
+  "docker": {}
+}

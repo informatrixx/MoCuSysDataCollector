@@ -1,0 +1,16 @@
+[Unit]
+Description=MoCuSysDataCollector local status report
+
+[Service]
+Type=oneshot
+User=mocu-sysdata
+Group=mocu-sysdata
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata run --send
+StateDirectory=mocu-sysdata-collector
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=180
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true

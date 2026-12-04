@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+
+# Local operating instructions, credentials and generated reports
+/Vorgabe/
+.env
+.env.*
+config.json
+msmtprc
+.msmtprc
+msmtp*.conf
+!/examples/msmtp.mailpit.conf
+*.password
+*.pem
+*.key
+*.p12
+*.pfx
+*.eml
+report.json
+report-*.json
+test-inbox/

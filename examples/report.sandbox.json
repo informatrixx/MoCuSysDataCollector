@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "report_id": "5867eac5-96b6-4964-a8c0-976eb8fe396e",
+  "host_id": "pilot-01",
+  "collected_at": "2026-12-01T05:30:00Z",
+  "environment": "sandbox",
+  "os": { "status": "ok", "id": "debian", "version_id": "13", "arch": "amd64" },
+  "kernel": {
+    "status": "ok",
+    "running": "6.12.0-fixture-amd64",
+    "installed": [{ "package": "linux-image-6.12.0-fixture-amd64", "version": "6.12.0-1", "arch": "amd64" }],
+    "truncated": false
+  },
+  "apt": {
+    "status": "ok",
+    "index_updated_at": "2026-11-30T06:00:00Z",
+    "index_evidence_status": "ok",
+    "archive_codenames": ["trixie", "trixie-security"],
+    "packages": [{ "package": "example", "arch": "amd64", "installed": "1.0-1",
+                   "candidate": "1.0-2", "hold": false, "security_versions": ["1.0-2"] }],
+    "truncated": false
+  },
+  "reboot": { "status": "not_available", "marker_present": false },
+  "disk": {
+    "status": "ok",
+    "filesystems": [{ "alias": "system", "status": "ok", "total_bytes": 1000000000,
+                      "available_bytes": 200000000, "total_inodes": 96000, "free_inodes": 31000 }],
+    "truncated": false
+  },
+  "backup": {
+    "status": "ok",
+    "jobs": [{ "alias": "nightly", "status": "ok", "observed_at": "2026-12-01T04:30:00Z",
+               "outcome": "failure", "last_success_at": "2026-11-30T04:30:00Z" }],
+    "truncated": false
+  },
+  "docker": {
+    "status": "ok",
+    "services": [{ "alias": "web", "status": "configured", "runtime": null, "observed_at": null }],
+    "truncated": false
+  },
+  "issues": []
+}

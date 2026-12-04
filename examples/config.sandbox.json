@@ -1,0 +1,12 @@
+{
+  "environment": "sandbox",
+  "host_id": "pilot-01",
+  "sender": "collector@example.invalid",
+  "recipient": "maintenance@example.invalid",
+  "apt_codenames": [],
+  "apt_success": null,
+  "reboot_marker": null,
+  "filesystems": {},
+  "backup": {},
+  "docker": {}
+}

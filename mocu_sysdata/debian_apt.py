@@ -1,0 +1,200 @@
+"""Read-only Debian APT observations bound to signed package lists."""
+import hashlib
+import re
+import subprocess
+from pathlib import Path
+
+from .contracts import ARCH, PACKAGE, VERSION, matches
+
+KEYRING = "/usr/share/keyrings/debian-archive-keyring.gpg"
+APT_HELPER = "/usr/lib/apt/apt-helper"
+MAX_INDEX_BYTES = 256 * 1024 * 1024
+MAX_RELEASE_BYTES = 1024 * 1024
+KERNEL_PACKAGE = r"linux-image-[0-9][a-z0-9.+~\-]{0,83}"
+
+
+def signed_release(path, apt_pkg):
+    if not path.is_file() or path.stat().st_size > MAX_RELEASE_BYTES:
+        return None
+    verified = subprocess.run(
+        ["/usr/bin/gpgv", "--homedir", "/nonexistent", "--keyring", KEYRING, "--output", "-", path],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8, check=False,
+    )
+    if verified.returncode:
+        return None
+    return apt_pkg.TagSection(verified.stdout.decode("utf-8"))
+
+
+def package_index_entries(release):
+    for line in release.get("SHA256", "").splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        checksum, size, name = parts
+        if (
+            matches(checksum, r"[a-f0-9]{64}") and matches(size, r"[0-9]{1,9}")
+            and matches(name, r"[a-z0-9-]+/binary-[a-z0-9-]+/Packages")
+            and int(size) <= MAX_INDEX_BYTES
+        ):
+            yield name, int(size), checksum
+
+
+def matches_index(path, expected_size, expected_hash):
+    digest = hashlib.sha256()
+    size = 0
+    with subprocess.Popen(
+        [APT_HELPER, "cat-file", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as reader:
+        try:
+            while chunk := reader.stdout.read(128 * 1024):
+                size += len(chunk)
+                if size > expected_size:
+                    return False
+                digest.update(chunk)
+            return reader.wait() == 0 and size == expected_size and digest.hexdigest() == expected_hash
+        finally:
+            if reader.poll() is None:
+                reader.kill()
+
+
+def verify_package_files(apt_pkg, cache, allowed):
+    source_list = apt_pkg.SourceList()
+    source_list.read_main_list()
+    lists_dir = Path(apt_pkg.config.find_dir("Dir::State::lists"))
+    package_files = {}
+    for package_file in cache.file_list:
+        if package_file.not_source or package_file.codename not in allowed:
+            continue
+        path = Path(package_file.filename)
+        if path.parent != lists_dir or path.is_symlink():
+            continue
+        # APT may store an uncompressed index or compress it locally.
+        cache_name = re.sub(r"\.(lz4|gz|xz|zst|bz2)$", "", path.name)
+        package_files[cache_name] = package_file
+
+    verified = {}
+    checked = set()
+    for source in source_list.list:
+        if not matches(source.dist, r"[A-Za-z0-9][A-Za-z0-9.-]{0,63}"):
+            continue
+        base = f"{source.uri.rstrip('/')}/dists/{source.dist}/"
+        prefix = apt_pkg.uri_to_filename(base)
+        matching = {name: file for name, file in package_files.items() if name.startswith(prefix)}
+        if not matching or prefix in checked:
+            continue
+        checked.add(prefix)
+        release_path = lists_dir / (prefix + "InRelease")
+        if release_path.is_symlink():
+            continue
+        release = signed_release(release_path, apt_pkg)
+        if release is None or release.get("Origin") != "Debian":
+            continue
+        codename = release.get("Codename")
+        label = release.get("Label")
+        if codename not in allowed or label not in ("Debian", "Debian-Security"):
+            continue
+        for name, size, checksum in package_index_entries(release):
+            file = matching.get(apt_pkg.uri_to_filename(base + name))
+            if file is not None and file.codename == codename and matches_index(file.filename, size, checksum):
+                verified[file.id] = (codename, label == "Debian-Security")
+    return verified
+
+
+def package_rows(packages, candidate_for, verified, hold_state, running_release):
+    reports, kernels = [], []
+    apt_truncated = kernel_truncated = False
+    running = None
+
+    for package in packages:
+        installed = package.current_ver
+        if installed is None:
+            continue
+        candidate = candidate_for(package)
+        sources = {file.id for file, _ in installed.file_list if not file.not_source}
+        visible_installed = installed.ver_str if sources & verified.keys() and matches(
+            installed.ver_str, VERSION
+        ) else None
+        name, arch = package.name, package.architecture
+        if not matches(name, PACKAGE) or not matches(arch, ARCH):
+            continue
+
+        if visible_installed and matches(name, KERNEL_PACKAGE):
+            kernels.append({"package": name, "version": visible_installed, "arch": arch})
+            if name == f"linux-image-{running_release}":
+                running = running_release
+
+        security = set()
+        for version in package.version_list:
+            if version.ver_str == installed.ver_str:
+                continue
+            if any(verified.get(file.id, (None, False))[1] for file, _ in version.file_list):
+                if matches(version.ver_str, VERSION):
+                    security.add(version.ver_str)
+                else:
+                    apt_truncated = True
+
+        visible_candidate = None
+        if candidate is not None:
+            candidate_files = {file.id for file, _ in candidate.file_list if not file.not_source}
+            if candidate_files and candidate_files <= verified.keys():
+                if matches(candidate.ver_str, VERSION):
+                    visible_candidate = candidate.ver_str
+                elif candidate.ver_str != installed.ver_str:
+                    apt_truncated = True
+
+        if security or (visible_candidate is not None and visible_candidate != installed.ver_str):
+            apt_truncated |= len(security) > 12
+            reports.append({
+                "package": name, "arch": arch, "installed": visible_installed,
+                "candidate": visible_candidate, "hold": package.selected_state == hold_state,
+                "security_versions": sorted(security)[:12],
+            })
+
+    reports.sort(key=lambda row: (not row["security_versions"], row["package"], row["arch"]))
+    kernels.sort(key=lambda row: (row["package"], row["arch"]))
+    apt_truncated |= len(reports) > 160
+    kernel_truncated |= len(kernels) > 32
+    return reports[:160], kernels[:32], running, apt_truncated, kernel_truncated
+
+
+def read_apt(allowed):
+    if not allowed:
+        return {"status": "not_configured", "archive_codenames": [], "packages": [], "truncated": False}, {
+            "status": "not_available", "running": None, "installed": [], "truncated": False,
+        }
+    import apt_pkg
+
+    apt_pkg.init_config()
+    apt_pkg.config.set("Dir::Cache::pkgcache", "")
+    apt_pkg.config.set("Dir::Cache::srcpkgcache", "")
+    apt_pkg.init_system()
+    lists = Path(apt_pkg.config.find_dir("Dir::State::lists"))
+    status_file = Path(apt_pkg.config.find_file("Dir::State::status"))
+    lists_before, status_before = lists.stat(), status_file.stat()
+    cache = apt_pkg.Cache()
+    verified = verify_package_files(apt_pkg, cache, set(allowed))
+    found = sorted({codename for codename, _ in verified.values()})
+    if not found:
+        return {"status": "not_available", "archive_codenames": [], "packages": [], "truncated": False}, {
+            "status": "not_available", "running": None, "installed": [], "truncated": False,
+        }
+
+    dependency_cache = apt_pkg.DepCache(cache)
+    with open("/proc/sys/kernel/osrelease", encoding="ascii") as kernel_file:
+        running_release = kernel_file.read(128).strip()
+    if not matches(running_release, r"[0-9][a-z0-9.+~\-]{0,95}"):
+        running_release = None
+    reports, kernels, running, apt_truncated, kernel_truncated = package_rows(
+        cache.packages, dependency_cache.get_candidate_ver, verified, apt_pkg.SELSTATE_HOLD, running_release,
+    )
+    for path, before in ((lists, lists_before), (status_file, status_before)):
+        after = path.stat()
+        if (before.st_ino, before.st_ctime_ns) != (after.st_ino, after.st_ctime_ns):
+            raise ValueError("apt_snapshot_changed")
+    return {
+        "status": "ok" if set(allowed) == set(found) else "partial",
+        "archive_codenames": found, "packages": reports, "truncated": apt_truncated,
+    }, {
+        "status": "ok" if running is not None else "partial" if kernels else "not_available",
+        "running": running, "installed": kernels, "truncated": kernel_truncated,
+    }
