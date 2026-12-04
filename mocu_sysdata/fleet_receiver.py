@@ -159,8 +159,9 @@ def findings(report, earlier, host, policy, instant, advisories=None):
     limits = policy.get("limits", DEFAULT_LIMITS)
     delayed = (instant - collected).total_seconds() > policy["expected_interval_seconds"]
 
-    def add(code, module, alias, evidence, *, uncertain=False, window=None, row=None, observed_at=None):
-        severity, recommendation, benefit = ACTIONS[code]
+    def add(code, module, alias, evidence, *, uncertain=False, window=None, row=None, observed_at=None,
+            severity=None):
+        default_severity, recommendation, benefit = ACTIONS[code]
         if observed_at is None:
             observed_at = report["collected_at"] if row is None else row["observed_at"]
         if row is not None:
@@ -168,7 +169,7 @@ def findings(report, earlier, host, policy, instant, advisories=None):
                 window = row["window_seconds"]
             uncertain = uncertain or row["status"] != "ok" or expired_export(row, instant)
         result.append({
-            "code": code, "severity": severity, "host_id": host, "module": module, "alias": alias,
+            "code": code, "severity": severity or default_severity, "host_id": host, "module": module, "alias": alias,
             "evidence": evidence, "observed_at": observed_at, "window_seconds": window,
             "uncertainty": "partial_or_projected" if uncertain or delayed else "observed",
             "recommendation": recommendation, "benefit": benefit,
@@ -292,6 +293,7 @@ def findings(report, earlier, host, policy, instant, advisories=None):
             elif module == "docker_images":
                 scanned_at = values["scanned_at"]
                 coverage = values["scan_coverage_bp"]
+                high = values["fixable_high"]
                 critical = values["fixable_critical"]
                 scan_age = None if scanned_at is None else instant - timestamp(scanned_at)
                 gaps = []
@@ -305,14 +307,17 @@ def findings(report, earlier, host, policy, instant, advisories=None):
                     gaps.append("scan_coverage_missing")
                 elif coverage < 10000:
                     gaps.append("scan_coverage_incomplete")
+                if high is None:
+                    gaps.append("high_count_missing")
                 if critical is None:
                     gaps.append("critical_count_missing")
-                evidence = {"scanned_at": scanned_at, "coverage_bp": coverage, "fixable_critical": critical}
+                evidence = {"scanned_at": scanned_at, "coverage_bp": coverage,
+                            "fixable_high": high, "fixable_critical": critical}
                 if gaps:
                     add_row("unknown", {**evidence, "scan_issues": gaps}, uncertain=True)
-                if critical and scan_age is not None and scan_age >= timedelta(0):
+                if (high or critical) and scan_age is not None and scan_age >= timedelta(0):
                     add("image_findings", module, alias, evidence, row=row, observed_at=scanned_at,
-                        uncertain=bool(gaps))
+                        severity="high" if critical else "medium", uncertain=bool(gaps))
             elif not stale and module in ("docker_storage", "storage_categories") and (
                 module == "storage_categories" or values["referenced"] is False
             ) and all(values[key] is True for key in (

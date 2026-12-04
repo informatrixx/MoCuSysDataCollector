@@ -385,7 +385,7 @@ class ReceiverTests(unittest.TestCase):
             with self.subTest(scan=scan, coverage=coverage, critical=critical):
                 report = report_at()
                 measured(report, "docker_images", "image-01", scanned_at=scan,
-                         scan_coverage_bp=coverage, fixable_critical=critical)
+                         scan_coverage_bp=coverage, fixable_high=0, fixable_critical=critical)
                 results = receiver.findings(report, [], "pilot-01", profile, instant)
                 gaps = [issue for row in results if row["code"] == "unknown"
                         for issue in row["evidence"]["scan_issues"]]
@@ -395,6 +395,40 @@ class ReceiverTests(unittest.TestCase):
                 if expects_finding:
                     self.assertEqual(findings[0]["observed_at"], scan)
                     self.assertEqual(findings[0]["uncertainty"], "partial_or_projected" if expected_gap else "observed")
+
+    def test_image_findings_use_both_counts_and_keep_unknown_counts_visible(self):
+        instant = timestamp(TIME)
+        profile = self.profile()["hosts"]["pilot-01"]
+        fresh_scan = stamp(instant - timedelta(hours=1))
+        old_scan = stamp(instant - timedelta(hours=37))
+        for scan, high, critical, severity, issue in (
+            (fresh_scan, 7, 0, "medium", None),
+            (fresh_scan, 7, 2, "high", None),
+            (fresh_scan, None, 0, None, "high_count_missing"),
+            (fresh_scan, None, 2, "high", "high_count_missing"),
+            (fresh_scan, 7, None, "medium", "critical_count_missing"),
+            (old_scan, 7, 0, "medium", "scan_expired"),
+            (fresh_scan, 0, 0, None, None),
+        ):
+            with self.subTest(scan=scan, high=high, critical=critical):
+                report = report_at()
+                measured(report, "docker_images", "image-01", scanned_at=scan, scan_coverage_bp=10000,
+                         fixable_high=high, fixable_critical=critical)
+                results = receiver.findings(report, [], "pilot-01", profile, instant)
+                gaps = [row for row in results if row["code"] == "unknown"]
+                findings = [row for row in results if row["code"] == "image_findings"]
+                self.assertEqual(len(gaps), int(issue is not None))
+                self.assertEqual(len(findings), int(severity is not None))
+                if issue:
+                    self.assertEqual(gaps[0]["evidence"]["scan_issues"], [issue])
+                for row in results:
+                    self.assertEqual(row["evidence"]["fixable_high"], high)
+                    self.assertEqual(row["evidence"]["fixable_critical"], critical)
+                if severity:
+                    finding, = findings
+                    self.assertEqual(finding["observed_at"], scan)
+                    self.assertEqual(finding["severity"], severity)
+                    self.assertEqual(finding["uncertainty"], "partial_or_projected" if issue else "observed")
 
     def test_trend_uses_distinct_observations_and_actual_intervals(self):
         instant = timestamp(TIME)
