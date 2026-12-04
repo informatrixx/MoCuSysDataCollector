@@ -331,6 +331,71 @@ class ReceiverTests(unittest.TestCase):
         self.assertTrue(all(item["observed_at"] == observed_at and item["window_seconds"] == 30
                             and item["uncertainty"] == "partial_or_projected" for item in findings))
 
+    def test_expired_archive_blocks_unattributed_apt_candidates(self):
+        collected = timestamp(TIME)
+        assessed = collected + timedelta(hours=2)
+        profile = self.profile()["hosts"]["pilot-01"]
+        for scenario, date, valid_until in (
+            ("valid_until", TIME, stamp(collected + timedelta(hours=1))),
+            ("security_date", stamp(collected - timedelta(hours=47)), stamp(collected + timedelta(hours=24))),
+        ):
+            with self.subTest(scenario=scenario):
+                report = report_at()
+                report["legacy"]["apt"].update(status="ok", index_updated_at=TIME, packages=[{
+                    "package": "fixture", "arch": "amd64", "installed": "1.0", "candidate": "2.0",
+                    "security_versions": ["2.0"], "hold": False,
+                }])
+                evidence = {"unproven_installed_count": 0, "indexes": [
+                    {"codename": "trixie-security", "date": date, "valid_until": valid_until, "security": True},
+                    {"codename": "trixie-security", "date": TIME,
+                     "valid_until": stamp(collected + timedelta(hours=24)), "security": True},
+                ]}
+                with patch.object(fleet, "run_worker", return_value=[True]):
+                    records = fleet.apt_records(report["legacy"], evidence, collected)
+                self.assertEqual([row["status"] for row in records], ["ok", "ok"])
+                report["modules"]["apt_indexes"] = contract.section(records)
+                before, = receiver.findings(report, [], "pilot-01", profile, collected)
+                self.assertEqual(before["code"], "security_update")
+                after = receiver.findings(report, [], "pilot-01", profile, assessed)
+                self.assertFalse(any(row["code"] == "security_update" for row in after))
+                archive_gap, = [row for row in after if row["module"] == "apt_indexes"]
+                self.assertEqual(archive_gap["alias"], "archive-01")
+                self.assertEqual(archive_gap["evidence"], {
+                    "status": "stale", "issues": ["expired"], "date": date, "valid_until": valid_until,
+                })
+                package_gap, = [row for row in after if row["module"] == "apt"]
+                self.assertEqual(package_gap["code"], "unknown")
+                self.assertFalse(package_gap["evidence"]["updated_index_evidence"])
+
+    def test_image_scan_age_and_coverage_are_independent_of_fresh_export(self):
+        instant = timestamp(TIME)
+        profile = self.profile()["hosts"]["pilot-01"]
+        fresh_scan = stamp(instant - timedelta(hours=3))
+        old_scan = stamp(instant - timedelta(hours=37))
+        for scan, coverage, critical, expected_gap, expects_finding in (
+            (old_scan, 10000, 1, "scan_expired", True),
+            (old_scan, 10000, 0, "scan_expired", False),
+            (None, 10000, 0, "scan_time_missing", False),
+            (fresh_scan, None, 0, "scan_coverage_missing", False),
+            (fresh_scan, 7500, 0, "scan_coverage_incomplete", False),
+            (fresh_scan, 10000, None, "critical_count_missing", False),
+            (fresh_scan, 10000, 0, None, False),
+            (fresh_scan, 10000, 1, None, True),
+        ):
+            with self.subTest(scan=scan, coverage=coverage, critical=critical):
+                report = report_at()
+                measured(report, "docker_images", "image-01", scanned_at=scan,
+                         scan_coverage_bp=coverage, fixable_critical=critical)
+                results = receiver.findings(report, [], "pilot-01", profile, instant)
+                gaps = [issue for row in results if row["code"] == "unknown"
+                        for issue in row["evidence"]["scan_issues"]]
+                self.assertEqual(gaps, [expected_gap] if expected_gap else [])
+                findings = [row for row in results if row["code"] == "image_findings"]
+                self.assertEqual(len(findings), int(expects_finding))
+                if expects_finding:
+                    self.assertEqual(findings[0]["observed_at"], scan)
+                    self.assertEqual(findings[0]["uncertainty"], "partial_or_projected" if expected_gap else "observed")
+
     def test_trend_uses_distinct_observations_and_actual_intervals(self):
         instant = timestamp(TIME)
         report = report_at()

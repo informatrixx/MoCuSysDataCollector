@@ -9,6 +9,7 @@ from .collectors import collect, run_worker
 from .contracts import (
     ALIAS, MAX_INPUT, SafeParser, decode, encode, fields, load_config, matches, now, protected_file, timestamp, validate,
 )
+from .debian_apt import archive_freshness
 from .fleet_contract import (
     EXPORT_SCHEMAS, MAX_EXPORT_AGE, MAX_EXPORTS, MAX_REPORT, MAX_ROWS, METRICS, NATIVE, SYSTEM_STATES,
     missing_expected_fields, record, section, validate_report, values_for,
@@ -137,20 +138,7 @@ def apt_records(report, evidence, instant):
         values = {key: source[key] for key in ("date", "valid_until", "security")}
         values["clock_synchronized"] = clock
         values["unproven_installed_count"] = evidence["unproven_installed_count"]
-        date = timestamp(values["date"]) if values["date"] else None
-        expiry = timestamp(values["valid_until"]) if values["valid_until"] else None
-        if clock is not True or date is None or date > instant + timedelta(minutes=5) or (
-            index_updated and index_updated > instant + timedelta(minutes=5)
-        ):
-            status, issues = "partial", ("clock",)
-        elif (expiry and expiry <= instant) or (index_updated and instant - index_updated >= timedelta(hours=48)) or (
-            values["security"] and instant - date >= timedelta(hours=48)
-        ):
-            status, issues = "stale", ("expired",)
-        elif index_updated is None or (values["security"] and expiry is None):
-            status, issues = "partial", ("incomplete",)
-        else:
-            status, issues = "ok", ()
+        status, issues = archive_freshness(values, index_updated, instant)
         # Keep suite names in v1. V2 uses stable limits and archive aliases for all records.
         rows.append(record("apt_indexes", f"archive-{len(rows) + 1:02d}", status, "apt",
                            at=report["collected_at"], values=values, issues=issues))

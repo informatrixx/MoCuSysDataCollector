@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import debian_advisories
 from .contracts import ALIAS, EMAIL, SafeParser, decode, encode, fields, matches, now, path_value, timestamp
+from .debian_apt import archive_freshness
 from .fleet_contract import MAX_EXPORT_AGE, missing_expected_fields, validate_report
 from .fleet_transport import MAX_MIME, fingerprint, private_config, unpack
 from .mail import state_directory
@@ -19,6 +20,7 @@ MAX_FINDINGS = 512
 MAX_REPORTS_PER_HOST = 512
 REPLAY_AGE = timedelta(hours=72)
 FUTURE = timedelta(minutes=5)
+IMAGE_SCAN_MAX_AGE = timedelta(hours=36)
 UNKNOWN = {"not_available", "unsupported", "stale", "partial", "truncated", "error"}
 DEFAULT_LIMITS = {"disk_used_bp": 9000, "disk_growth_days": 30, "certificate_days": 14, "support_days": 180}
 LIMIT_RANGES = {"disk_used_bp": (1, 10000), "disk_growth_days": (1, 365),
@@ -157,11 +159,11 @@ def findings(report, earlier, host, policy, instant, advisories=None):
     limits = policy.get("limits", DEFAULT_LIMITS)
     delayed = (instant - collected).total_seconds() > policy["expected_interval_seconds"]
 
-    def add(code, module, alias, evidence, *, uncertain=False, window=None, row=None):
+    def add(code, module, alias, evidence, *, uncertain=False, window=None, row=None, observed_at=None):
         severity, recommendation, benefit = ACTIONS[code]
-        observed_at = report["collected_at"]
+        if observed_at is None:
+            observed_at = report["collected_at"] if row is None else row["observed_at"]
         if row is not None:
-            observed_at = row["observed_at"]
             if window is None:
                 window = row["window_seconds"]
             uncertain = uncertain or row["status"] != "ok" or expired_export(row, instant)
@@ -287,12 +289,30 @@ def findings(report, earlier, host, policy, instant, advisories=None):
             elif module == "applications" and (values["healthy"] is False or values["replication_ok"] is False):
                 add_row("application_unhealthy",
                     {"healthy": values["healthy"], "replication_ok": values["replication_ok"]})
-            elif module == "docker_images" and values["fixable_critical"] and values["scanned_at"] and (
-                timedelta(0) <= instant - timestamp(values["scanned_at"]) <= timedelta(hours=36)
-            ):
-                add_row("image_findings", {"fixable_critical": values["fixable_critical"],
-                    "scanned_at": values["scanned_at"], "coverage_bp": values["scan_coverage_bp"]},
-                    uncertain=values["scan_coverage_bp"] != 10000)
+            elif module == "docker_images":
+                scanned_at = values["scanned_at"]
+                coverage = values["scan_coverage_bp"]
+                critical = values["fixable_critical"]
+                scan_age = None if scanned_at is None else instant - timestamp(scanned_at)
+                gaps = []
+                if scan_age is None:
+                    gaps.append("scan_time_missing")
+                elif scan_age < timedelta(0):
+                    gaps.append("scan_time_future")
+                elif scan_age >= IMAGE_SCAN_MAX_AGE:
+                    gaps.append("scan_expired")
+                if coverage is None:
+                    gaps.append("scan_coverage_missing")
+                elif coverage < 10000:
+                    gaps.append("scan_coverage_incomplete")
+                if critical is None:
+                    gaps.append("critical_count_missing")
+                evidence = {"scanned_at": scanned_at, "coverage_bp": coverage, "fixable_critical": critical}
+                if gaps:
+                    add_row("unknown", {**evidence, "scan_issues": gaps}, uncertain=True)
+                if critical and scan_age is not None and scan_age >= timedelta(0):
+                    add("image_findings", module, alias, evidence, row=row, observed_at=scanned_at,
+                        uncertain=bool(gaps))
             elif not stale and module in ("docker_storage", "storage_categories") and (
                 module == "storage_categories" or values["referenced"] is False
             ) and all(values[key] is True for key in (
@@ -317,15 +337,17 @@ def findings(report, earlier, host, policy, instant, advisories=None):
     indexes = report["modules"]["apt_indexes"]
     archives = [row for row in indexes["records"] if row["values"]["security"] is not None]
     updated = timestamp(apt["index_updated_at"]) if apt["index_updated_at"] is not None else None
-    valid_security = any(
-        values["security"] is True and values["clock_synchronized"] is True
-        and values["valid_until"] is not None and timestamp(values["valid_until"]) > instant
-        for values in (row["values"] for row in archives)
-    )
+    archive_states = [(row, *archive_freshness(row["values"], updated, instant)) for row in archives]
+    for row, status, issues in archive_states:
+        if status != "ok":
+            add("unknown", "apt_indexes", row["alias"], {
+                "status": status, "issues": list(issues), "date": row["values"]["date"],
+                "valid_until": row["values"]["valid_until"],
+            }, uncertain=True, row=row)
     indexes_current = (
         apt["status"] == "ok" and indexes["status"] in ("ok", "partial") and not indexes["omitted"]
-        and valid_security and all(row["status"] == "ok" for row in archives)
-        and updated is not None and timedelta(0) <= instant - updated < timedelta(hours=48)
+        and any(row["values"]["security"] is True for row in archives)
+        and all(row["status"] == status == "ok" for row, status, _ in archive_states)
     )
     unproven_counts = [row["values"]["unproven_installed_count"] for row in indexes["records"]
                        if row["values"]["unproven_installed_count"] is not None]
@@ -353,7 +375,7 @@ def findings(report, earlier, host, policy, instant, advisories=None):
         }, uncertain=True)
     if advisories is not None:
         for match in debian_advisories.affected(report, advisories):
-            add("advisory_match", "apt", "packages", match, uncertain=apt["status"] != "ok")
+            add("advisory_match", "apt", "packages", match, uncertain=not indexes_current or coverage_gaps)
     return result
 
 

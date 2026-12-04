@@ -2,17 +2,35 @@
 import hashlib
 import re
 import subprocess
-from datetime import timezone
+from datetime import timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from .contracts import ARCH, PACKAGE, VERSION, matches
+from .contracts import ARCH, PACKAGE, VERSION, matches, timestamp
 
 KEYRING = "/usr/share/keyrings/debian-archive-keyring.gpg"
 APT_HELPER = "/usr/lib/apt/apt-helper"
 MAX_INDEX_BYTES = 256 * 1024 * 1024
 MAX_RELEASE_BYTES = 1024 * 1024
 KERNEL_PACKAGE = r"linux-image-[0-9][a-z0-9.+~\-]{0,83}"
+INDEX_MAX_AGE = timedelta(hours=48)
+CLOCK_TOLERANCE = timedelta(minutes=5)
+
+
+def archive_freshness(values, index_updated, instant):
+    date = timestamp(values["date"]) if values["date"] is not None else None
+    expiry = timestamp(values["valid_until"]) if values["valid_until"] is not None else None
+    if values["clock_synchronized"] is not True or date is None or date > instant + CLOCK_TOLERANCE or (
+        index_updated is not None and index_updated > instant + CLOCK_TOLERANCE
+    ):
+        return "partial", ("clock",)
+    if (expiry is not None and expiry <= instant) or (
+        index_updated is not None and instant - index_updated >= INDEX_MAX_AGE
+    ) or (values["security"] and instant - date >= INDEX_MAX_AGE):
+        return "stale", ("expired",)
+    if index_updated is None or (values["security"] and expiry is None):
+        return "partial", ("incomplete",)
+    return "ok", ()
 
 
 def signed_release(path, apt_pkg):
