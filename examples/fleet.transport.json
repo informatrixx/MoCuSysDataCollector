@@ -1,0 +1,10 @@
+{
+  "host_id": "pilot-01",
+  "sender": "collector-pilot-01@example.invalid",
+  "recipient": "maintenance@example.invalid",
+  "signer": "1111111111111111111111111111111111111111",
+  "encryption_key": "2222222222222222222222222222222222222222",
+  "gpg_home": "/var/lib/mocu-fleet-transport/keys",
+  "smtp_file": "/etc/mocu-sysdata-collector/msmtp.conf",
+  "collector_uid": 1234
+}

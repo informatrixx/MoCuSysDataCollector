@@ -1,0 +1,15 @@
+{
+  "recipient": "maintenance@example.invalid",
+  "gpg_home": "/var/lib/mocu-fleet-receiver/keys",
+  "retention_days": 90,
+  "advisory_file": null,
+  "hosts": {
+    "pilot-01": {
+      "sender": "collector-pilot-01@example.invalid",
+      "signer": "1111111111111111111111111111111111111111",
+      "environment": "production",
+      "expected_interval_seconds": 129600,
+      "backup_max_age_seconds": 129600
+    }
+  }
+}

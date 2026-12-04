@@ -20,6 +20,7 @@ MAX_ATTEMPTS = 3
 MAX_AGE = timedelta(hours=72)
 UUID_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 SENDMAIL = "/usr/sbin/sendmail"
+SUBJECT = "[MoCuSysDataCollector] "
 
 
 def event(code):
@@ -41,7 +42,7 @@ def render(report, config):
     message = EmailMessage(policy=SMTP)
     message["From"] = config["sender"]
     message["To"] = config["recipient"]
-    message["Subject"] = f"[MoCuSysDataCollector] {report['host_id']}"
+    message["Subject"] = SUBJECT + report["host_id"]
     message["Date"] = format_datetime(timestamp(report["collected_at"]))
     domain = config["sender"].rsplit("@", 1)[1]
     message["Message-ID"] = f"<{report['report_id']}@{domain}>"
@@ -59,10 +60,11 @@ def sync_directory(path):
         os.close(descriptor)
 
 
-def atomic_write(path, data):
+def atomic_write(path, data, *, mode=0o600):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mocu-tmp-", delete=False) as handle:
         temporary = Path(handle.name)
         try:
+            os.fchmod(handle.fileno(), mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())

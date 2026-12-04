@@ -1,0 +1,10 @@
+[Unit]
+Description=Submit MoCu fleet reports hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

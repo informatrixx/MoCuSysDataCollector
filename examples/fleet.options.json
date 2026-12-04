@@ -1,0 +1,8 @@
+{
+  "sample_seconds": 2,
+  "system": true,
+  "legacy_apt_view": false,
+  "interfaces": {},
+  "services": {},
+  "exports": {}
+}

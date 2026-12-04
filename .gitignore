@@ -18,4 +18,5 @@ msmtp*.conf
 *.eml
 report.json
 report-*.json
+!/docs/report-v2.schema.json
 test-inbox/

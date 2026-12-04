@@ -1,28 +1,19 @@
 """Command line entry point."""
-import argparse
 import sys
 from pathlib import Path
 
 from .collectors import collect
-from .contracts import MAX_REPORT, decode, encode, load_config
+from .contracts import MAX_REPORT, SafeParser, decode, encode, load_config
 from .mail import event, render, send_run
 
 CONFIG = "/etc/mocu-sysdata-collector/config.json"
 STATE = "/var/lib/mocu-sysdata-collector"
 
 
-class Parser(argparse.ArgumentParser):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, allow_abbrev=False, **kwargs)
-
-    def error(self, message):
-        self.exit(2, "invalid_arguments\n")
-
-
 def main():
-    parser = Parser(prog="mocu-sysdata-collector")
+    parser = SafeParser(prog="mocu-sysdata-collector")
     parser.add_argument("--config", type=Path, default=Path(CONFIG))
-    commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
+    commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("collect", help="Write a JSON report to stdout")
     mime = commands.add_parser("render-mail", help="Write a MIME message to stdout")
     mime.add_argument("report", type=Path, help="Local report file or - for stdin")
