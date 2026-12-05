@@ -178,7 +178,7 @@ def trim(report):
         raise ValueError("report_budget")
 
 
-def collect_v2(config, options, sample_state=None):
+def collect_v2(config, options, sample_state=None, options_identity=None):
     official_only = options.get("debian_archive_view") is True
     inventory_packages = options.get("installed_packages", False)
     profile = options.get("monitoring")
@@ -216,14 +216,14 @@ def collect_v2(config, options, sample_state=None):
         from .fleet_inventory import collect_inventory
         report["inventory"] = collect_inventory(inventory_packages, options.get("docker_inventory", False),
                                                  apt.get("archive_sources", ()), options.get("nodesource_inventory", False))
-        report["schema_version"] = 3
+        report.update(schema_version=3, disk_measurement_scope="collector_namespace")
         if profile is not None:
             from .monitoring import collect as monitor
             apt_policy = apt.get("policy_candidates", {
                 "status": "not_available" if monitor_policy else "not_configured", "omitted": 0, "candidates": [],
             })
             report["monitoring"] = monitor(profile, apt_policy, sample_state, instant, system, interfaces,
-                                           options["interfaces"])
+                                           options["interfaces"], options_identity)
         if len(encode(report)) > report_limit(3):
             raise ValueError("inventory_report_budget")
     validate_report(report)
@@ -263,12 +263,16 @@ def main():
                 raise ValueError("input_limit")
             publish(args.module, args.alias, decode(raw))
         else:
+            from .mount_observer import config_identity
+            identity = config_identity(args.options)
             options = load_options(args.options.absolute())
+            if config_identity(args.options) != identity:
+                raise ValueError("options_changed")
             if args.action == "sample":
                 from .sampling import save_sample
                 save_sample(args.state, options)
                 return 0
-            payload = encode(collect_v2(load_config(args.config.absolute()), options, args.state))
+            payload = encode(collect_v2(load_config(args.config.absolute()), options, args.state, identity))
             if args.output is None:
                 sys.stdout.buffer.write(payload + b"\n")
             else:

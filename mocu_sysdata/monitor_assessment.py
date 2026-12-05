@@ -149,13 +149,18 @@ def elapsed(at, current, seconds):
 
 
 def observation_index(report, name):
-    return {row["alias"]: row for row in report.get("monitoring", {}).get(name, [])}
+    monitoring = report.get("monitoring", {})
+    rows = {row["alias"]: row for row in monitoring.get(name, [])}
+    if name == "mounts":
+        rows.update((row["alias"], row) for row in monitoring.get("host_mounts", []))
+    return rows
 
 
 def disk_trend(current, earlier):
     rows = [*earlier, current]
     if len(rows) < 3 or any(
         row["status"] != "ok" or row["same_mount"] is not True or row["filesystem"] != current["filesystem"]
+        or row.get("measurement_scope") != current.get("measurement_scope")
         or row["total_bytes"] != current["total_bytes"] or row["available_bytes"] is None for row in rows
     ):
         return None
@@ -256,12 +261,16 @@ def timer_checks(put, row, spec, instant):
 
 
 def mount_checks(put, row, spec, previous):
+    scope = row.get("measurement_scope")
+    if scope in ("unknown", "container_namespace", "collector_namespace"):
+        return
     if spec["required"] and row["matches"] is not None and row["status"] == "ok":
         put("mount_missing", not row["matches"], {"present": row["present"], "matches": row["matches"],
                                                  "filesystem": row["filesystem"]}, high=True)
     if row["same_mount"] is not True:
         return
-    put("mount_read_only", row["read_only"], {"read_only": row["read_only"]}, high=True)
+    if scope == "host":
+        put("mount_read_only", row["read_only"], {"read_only": row["read_only"], "measurement_scope": scope}, high=True)
     total, free, available = (row[key] for key in ("total_bytes", "free_bytes", "available_bytes"))
     if total and free is not None and available is not None:
         used = max(0, total - free) * 10000 // total

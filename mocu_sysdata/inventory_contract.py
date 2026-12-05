@@ -35,6 +35,7 @@ MOUNT = obj(
     read_only=BOOL, nosuid=BOOL, nodev=BOOL, noexec=BOOL,
     propagation=enum("private", "shared", "slave", "shared_slave", "unbindable", "unknown"),
 )
+MOUNT["properties"]["measurement_scope"] = enum("container_namespace")
 CONTAINER = obj(
     alias=ALIAS_RULE, state=enum("populated_cgroup", "empty_cgroup", "unknown"),
     resource_status=enum("ok", "partial", "not_available"),
