@@ -21,8 +21,13 @@ UTC = timezone.utc
 def profile_for(profile):
     if not isinstance(profile, dict):
         raise ValueError("monitoring_type")
-    profile = {"cron": {}, **profile}
-    fields(profile, ("services", "timers", "mounts", "cron"))
+    profile = {"cron": {}, "host_mount_export": None, **profile}
+    fields(profile, ("services", "timers", "mounts", "cron", "host_mount_export"))
+    mount_export = profile["host_mount_export"]
+    if mount_export is not None:
+        export_spec(mount_export)
+        if mount_export["uid"] == 0:
+            raise ValueError("mount_export_owner")
     for name in ("services", "timers", "mounts"):
         group = profile[name]
         if not isinstance(group, dict) or len(group) > MAX_CHECKS or any(not matches(alias, ALIAS) for alias in group):
@@ -216,7 +221,11 @@ def timers(rows):
     return result
 
 
-def mounts(rows):
+def mounts(rows, scope="collector_namespace"):
+    return [{**row, "measurement_scope": scope} for row in mount_observations(rows)]
+
+
+def mount_observations(rows):
     result = []
     table = mount_entries(spec["path"] for spec in rows.values())
     for alias, spec in rows.items():
@@ -242,7 +251,10 @@ def mounts(rows):
             try:
                 dev = os.fstat(fd).st_dev
                 counts = os.fstatvfs(fd)
-                stable = f"{os.major(dev)}:{os.minor(dev)}" == device and mount_entries([path]).get(path) == current
+                from .mount_observer import mount_id
+                stable = mount_id(fd) == mount[0] and f"{os.major(dev)}:{os.minor(dev)}" == device and (
+                    mount_entries([path]).get(path) == current
+                )
             finally:
                 os.close(fd)
             if not stable:
@@ -257,7 +269,7 @@ def mounts(rows):
     return result
 
 
-def collect(profile, apt, sample_state, instant, system, interfaces, interface_names):
+def collect(profile, apt, sample_state, instant, system, interfaces, interface_names, options_identity=None):
     from .sampling import monitoring_windows
 
     observed = {}
@@ -267,6 +279,12 @@ def collect(profile, apt, sample_state, instant, system, interfaces, interface_n
             observed[group] = run_worker("monitor_" + group, specs, 28) if specs else []
         except (OSError, ValueError, subprocess.SubprocessError):
             observed[group] = [observation(alias, "error", KEYS[group]) for alias in specs]
+            if group == "mounts":
+                for row in observed[group]:
+                    row["measurement_scope"] = "unknown"
+    if profile.get("host_mount_export") is not None:
+        from .mount_observer import read_mount_export
+        observed["host_mounts"] = read_mount_export(profile, instant, options_identity)
     cron = profile.get("cron", {})
     if cron:
         from .cron import unavailable

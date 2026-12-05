@@ -33,6 +33,7 @@ TIMER = observation(load=enum(*UNIT_STATES), active=SYSTEM_STATES, active_since=
                     job_started_at=STAMP, job_finished_at=STAMP, last_success_at=STAMP)
 MOUNT = observation(present=BOOL, matches=BOOL, filesystem=enum(*FILESYSTEMS), read_only=BOOL, total_bytes=COUNT,
                     free_bytes=COUNT, available_bytes=COUNT, total_inodes=COUNT, free_inodes=COUNT, same_mount=BOOL)
+MOUNT["properties"]["measurement_scope"] = enum("host", "collector_namespace", "container_namespace", "unknown")
 INTERFACE = observation(carrier=BOOL, state=enum("up", "down", "unknown", "dormant", "lowerlayerdown", "testing", "notpresent"),
                         mtu=integer(1048576), window_seconds=COUNT, samples=integer(96), counter_reset=BOOL,
                         bond_members=integer(64), bond_members_up=integer(64), bond_failover=BOOL,
@@ -59,3 +60,5 @@ MONITORING = obj(version=enum(1), services=array(UNIT, MAX_CHECKS), timers=array
                  apt=obj(status=enum("not_configured", "ok", "partial", "not_available"),
                          omitted=COUNT, candidates=array(APT_POLICY_ROW, MAX_APT_ROWS)))
 MONITORING["properties"]["cron"] = array(CRON_SOURCE, MAX_CHECKS)
+
+MONITORING["properties"]["host_mounts"] = array(MOUNT, MAX_CHECKS)

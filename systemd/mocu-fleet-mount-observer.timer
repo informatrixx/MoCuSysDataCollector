@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh approved MoCu host mount measurements
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=45s
+
+[Install]
+WantedBy=timers.target

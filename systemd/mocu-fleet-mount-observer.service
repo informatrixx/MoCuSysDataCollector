@@ -1,0 +1,22 @@
+[Unit]
+Description=Read approved filesystems from the system manager mount namespace
+
+[Service]
+Type=oneshot
+User=mocu-mount-observer
+Group=mocu-fleet-report
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.mount_observer --options /etc/mocu-sysdata-collector/fleet.json
+RuntimeDirectory=mocu-fleet-mounts
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=20
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+# This dedicated read-only producer needs the system manager's mount view.
+# The separate fleet collector keeps its existing mount isolation.
