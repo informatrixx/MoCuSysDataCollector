@@ -71,7 +71,10 @@ def main():
                 payload=encrypted, output_limit=MAX_INVENTORY_REPORT,
             )
             report = decode(plaintext)
-            validate_report(report)
+            validate_report(report, len(plaintext))
+            from .report_delivery import MAX_OPERATIONS_REPORT, kind
+            if kind(report) == "operations" and len(encrypted) > MAX_OPERATIONS_REPORT + CIPHER_OVERHEAD:
+                raise ValueError("attachment_budget")
             if report["schema_version"] != 3 or report["host_id"] != args.host:
                 raise ValueError("attachment_identity")
             with database(args.state) as db:

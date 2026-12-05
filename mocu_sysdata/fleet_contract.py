@@ -1,7 +1,7 @@
 """Closed fleet contracts shared by producers, collector and receiver."""
 from datetime import timedelta
 
-from .contracts import ALIAS, SCHEMA as V1, UTC_TIME, timestamp, validate
+from .contracts import ALIAS, SCHEMA as V1, UTC_TIME, encode, timestamp, validate
 
 MAX_REPORT = 64 * 1024
 MAX_ROWS = 16
@@ -218,28 +218,37 @@ def report_schema(version):
         raise ValueError("schema_version")
     from .inventory_contract import INVENTORY
     from .monitoring_contract import MONITORING
+    from .report_delivery import DELIVERY
 
     return {
         **SCHEMA, "title": "MoCuSysDataCollector status and inventory report v3",
         "properties": {**SCHEMA["properties"], "schema_version": enum(3), "inventory": INVENTORY,
-                       "monitoring": MONITORING,
+                       "monitoring": MONITORING, "delivery": DELIVERY,
                        "disk_measurement_scope": enum("collector_namespace", "unknown")},
         "required": [*SCHEMA["required"], "inventory"],
     }
 
 
-def report_limit(version):
+def report_limit(version, kind=None):
+    if version == 3 and kind == "operations":
+        from .report_delivery import MAX_OPERATIONS_REPORT
+        return MAX_OPERATIONS_REPORT
     if version == 3:
         from .inventory_contract import MAX_INVENTORY_REPORT
         return MAX_INVENTORY_REPORT
     return MAX_REPORT
 
 
-def validate_report(report):
+def validate_report(report, raw_size=None):
     if not isinstance(report, dict):
         raise ValueError("report_shape")
     version = report.get("schema_version")
     validate(report, report_schema(version))
+    from .report_delivery import kind, validate_delivery
+    limit = report_limit(version, kind(report))
+    if (raw_size is not None and raw_size > limit) or len(encode(report)) > limit:
+        raise ValueError("report_budget")
+    validate_delivery(report)
     if any(report[key] != report["legacy"][key] for key in ("host_id", "report_id", "collected_at", "environment")):
         raise ValueError("report_binding")
     for group in report["modules"].values():
@@ -310,7 +319,10 @@ def validate_report(report):
             or packages["status"] == "not_configured" and (rows or packages["observed_at"] is not None)
         ):
             raise ValueError("package_inventory_status")
-        snapshot = report["inventory"]["docker"]["snapshot"]
+        docker = report["inventory"]["docker"]
+        if "delivery" in report and any(not public_package(row) for row in docker["installed_components"]):
+            raise ValueError("docker_inventory_policy")
+        snapshot = docker["snapshot"]
         if snapshot is not None:
             containers = snapshot["containers"]
             if len({item["alias"] for item in containers}) != len(containers):
