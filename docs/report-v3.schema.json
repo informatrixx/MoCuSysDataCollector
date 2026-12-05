@@ -45,6 +45,8 @@
             "status": {
               "enum": [
                 "ok",
+                "partial",
+                "not_available",
                 "not_configured"
               ]
             },
@@ -103,6 +105,12 @@
                       "maxLength": 32
                     },
                     "maxItems": 16
+                  },
+                  "public_origin": {
+                    "enum": [
+                      "debian",
+                      "nodesource"
+                    ]
                   }
                 },
                 "required": [
@@ -113,6 +121,38 @@
                 "additionalProperties": false
               },
               "maxItems": 20000
+            },
+            "coverage": {
+              "type": "object",
+              "properties": {
+                "policy": {
+                  "enum": [
+                    "public-archives-v1"
+                  ]
+                },
+                "installed": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 20000
+                },
+                "suppressed": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 20000
+                }
+              },
+              "required": [
+                "policy",
+                "installed",
+                "suppressed"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [
@@ -176,6 +216,12 @@
                       "maxLength": 32
                     },
                     "maxItems": 16
+                  },
+                  "public_origin": {
+                    "enum": [
+                      "debian",
+                      "nodesource"
+                    ]
                   }
                 },
                 "required": [

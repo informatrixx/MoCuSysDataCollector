@@ -29,10 +29,10 @@ def load_options(path):
 def options_for(options):
     if not isinstance(options, dict):
         raise ValueError("config_type")
-    optional_switches = ("legacy_apt_view", "debian_archive_view", "installed_packages", "docker_inventory")
+    optional_switches = ("legacy_apt_view", "debian_archive_view", "installed_packages", "docker_inventory", "nodesource_inventory")
     options = {"monitoring": None, **dict.fromkeys(optional_switches, False), **options}
     fields(options, ("sample_seconds", "system", "interfaces", "services", "exports", "legacy_apt_view",
-                     "debian_archive_view", "installed_packages", "docker_inventory", "monitoring"))
+                     "debian_archive_view", "installed_packages", "docker_inventory", "nodesource_inventory", "monitoring"))
     if any(type(options[key]) is not bool for key in ("system", *optional_switches)) or (
         type(options["sample_seconds"]) is not int
     ) or not (
@@ -185,7 +185,7 @@ def collect_v2(config, options, sample_state=None):
     monitor_policy = profile is not None and options.get("legacy_apt_view") is True
     apt_config = config if official_only or options.get("legacy_apt_view") is True else {**config, "apt_codenames": []}
     legacy, apt = collect(apt_config, apt_details=True, official_apt_only=official_only,
-                          apt_source_matches=inventory_packages,
+                          apt_source_matches=inventory_packages or options.get("docker_inventory", False),
                           **({"apt_monitor_policy": True} if monitor_policy else {}))
     instant = timestamp(now())
     report = {key: legacy[key] for key in ("host_id", "report_id", "collected_at", "environment")}
@@ -215,7 +215,7 @@ def collect_v2(config, options, sample_state=None):
     if inventory_packages or options.get("docker_inventory") or profile is not None:
         from .fleet_inventory import collect_inventory
         report["inventory"] = collect_inventory(inventory_packages, options.get("docker_inventory", False),
-                                                 apt.get("archive_sources", ()))
+                                                 apt.get("archive_sources", ()), options.get("nodesource_inventory", False))
         report["schema_version"] = 3
         if profile is not None:
             from .monitoring import collect as monitor

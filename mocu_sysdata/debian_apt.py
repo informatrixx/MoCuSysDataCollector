@@ -1,14 +1,17 @@
 """Read-only Debian APT observations bound to signed package lists."""
 import hashlib
+import os
 import re
 import subprocess
-from tempfile import TemporaryDirectory
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory, TemporaryFile
 from datetime import timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from .contracts import ALIAS, ARCH, PACKAGE, VERSION, matches, timestamp
 
+DPKG_STATUS = Path("/var/lib/dpkg/status")
 KEYRING = "/usr/share/keyrings/debian-archive-keyring.gpg"
 APT_HELPER = "/usr/lib/apt/apt-helper"
 MAX_INDEX_BYTES = 256 * 1024 * 1024
@@ -62,22 +65,36 @@ def package_index_entries(release):
             yield name, int(size), checksum
 
 
+@contextmanager
+def index_reader(path):
+    # apt-helper initializes libapt before decoding the public index. Pass
+    # a closed configuration before that initialization, including on Debian 12.
+    with TemporaryFile() as config:
+        config.write(b'Dir::Etc::parts "/nonexistent";\nDir::Etc::main "/dev/null";\n')
+        config.flush()
+        descriptor = config.fileno()
+        with subprocess.Popen(
+            [APT_HELPER, "cat-file", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "APT_CONFIG": f"/proc/self/fd/{descriptor}"},
+            pass_fds=(descriptor,),
+        ) as reader:
+            try:
+                yield reader
+            finally:
+                if reader.poll() is None:
+                    reader.kill()
+
+
 def matches_index(path, expected_size, expected_hash):
     digest = hashlib.sha256()
     size = 0
-    with subprocess.Popen(
-        [APT_HELPER, "cat-file", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as reader:
-        try:
-            while chunk := reader.stdout.read(128 * 1024):
-                size += len(chunk)
-                if size > expected_size:
-                    return False
-                digest.update(chunk)
-            return reader.wait() == 0 and size == expected_size and digest.hexdigest() == expected_hash
-        finally:
-            if reader.poll() is None:
-                reader.kill()
+    with index_reader(path) as reader:
+        while chunk := reader.stdout.read(128 * 1024):
+            size += len(chunk)
+            if size > expected_size:
+                return False
+            digest.update(chunk)
+        return reader.wait() == 0 and size == expected_size and digest.hexdigest() == expected_hash
 
 
 def verify_package_files(apt_pkg, cache, allowed):
@@ -139,7 +156,7 @@ def release_time(value):
 
 
 def package_rows(packages, candidate_for, verified, hold_state, running_release, newer=None, coverage=None,
-                 archive_sources=None, monitor_candidate=None):
+                 archive_sources=None, monitor_candidate=None, public_only=False):
     reports, kernels = [], []
     apt_truncated = kernel_truncated = False
     running = None
@@ -150,7 +167,17 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release,
         if installed is None:
             continue
         candidate = candidate_for(package)
-        sources = {file.id for file, _ in installed.file_list if not file.not_source}
+        public_version = installed
+        if public_only:
+            # Debian's cache may represent the same binary version twice when
+            # the installed-status projection omits unrelated dependency data.
+            matches_in_archive = [
+                version for version in package.version_list
+                if version.ver_str == installed.ver_str and version.arch == installed.arch
+                and any(file.id in verified for file, _ in version.file_list)
+            ]
+            public_version = matches_in_archive[0] if len(matches_in_archive) == 1 else None
+        sources = {file.id for file, _ in public_version.file_list if not file.not_source} if public_version else set()
         visible_installed = installed.ver_str if sources & verified.keys() and matches(
             installed.ver_str, VERSION
         ) else None
@@ -160,7 +187,12 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release,
         if not matches(name, PACKAGE) or not matches(arch, ARCH):
             continue
         if visible_installed and archive_sources is not None:
-            archive_sources(name, installed)
+            exact = archive_sources(name, public_version)
+            if public_only and not exact:
+                coverage["unproven_installed_count"] += 1
+                continue
+        if public_only and visible_installed is None:
+            continue
 
         if visible_installed and matches(name, KERNEL_PACKAGE):
             kernels.append({"package": name, "version": visible_installed, "arch": arch})
@@ -214,6 +246,29 @@ def debian_archive_sources(allowed):
     return "".join(lines)
 
 
+@contextmanager
+def projected_dpkg_status(directory):
+    from .fleet_inventory import read_packages
+
+    before = DPKG_STATUS.stat()
+    rows = read_packages(include_selection=True)
+    path = Path(directory) / "dpkg-projection"
+    with path.open("xb") as output:
+        os.fchmod(output.fileno(), 0o600)
+        for row in rows:
+            output.write((
+                f"Package: {row['package']}\nArchitecture: {row['arch']}\n"
+                f"Status: {row['selection']} ok installed\nVersion: {row['installed']}\n"
+                f"Source: {row['source_package']} ({row['source_version']})\n"
+                "Maintainer: unavailable\nDescription: unavailable\n\n"
+            ).encode("ascii"))
+    installed = {(row["package"], row["arch"]): (row["source_package"], row["source_version"]) for row in rows}
+    yield str(path), installed
+    after = DPKG_STATUS.stat()
+    if (before.st_dev, before.st_ino, before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_ctime_ns):
+        raise ValueError("dpkg_status_changed")
+
+
 def read_apt(allowed, *, details=False, official_only=False, source_matches=False, monitor_policy=False):
     evidence = {"indexes": [], "unproven_installed_count": None}
     if not allowed:
@@ -226,15 +281,18 @@ def read_apt(allowed, *, details=False, official_only=False, source_matches=Fals
     if official_only:
         # This runs in an isolated worker. Prepare the replacement source
         # directory before libapt initializes and reads any configuration.
-        with TemporaryDirectory(prefix="mocu-apt-") as directory:
+        with TemporaryDirectory(prefix="mocu-apt-") as directory, projected_dpkg_status(directory) as projection:
+            status_file, installed = projection
             (Path(directory) / "sources.list").write_text(debian_archive_sources(allowed), encoding="ascii")
             for key, value in {
                 "Dir::Etc": directory, "Dir::Etc::main": "-", "Dir::Etc::parts": "-",
                 "Dir::Etc::sourcelist": "sources.list", "Dir::Etc::sourceparts": "-",
+                "Dir::State::status": status_file, "Dir::State::extended_states": directory + "/extended_states",
             }.items():
                 apt_pkg.config.set(key, value)
             return read_apt_snapshot(apt_pkg, allowed, evidence, details=details, official_only=True,
-                                     source_matches=source_matches)
+                                     source_matches=source_matches,
+                                     projected=installed)
     return read_apt_snapshot(apt_pkg, allowed, evidence, details=details, official_only=False,
                              source_matches=source_matches, monitor_policy=monitor_policy)
 
@@ -250,14 +308,19 @@ def source_tuple(records, package, version, verified):
     return next(iter(metadata)) if len(metadata) == 1 else (None, None)
 
 
-def verified_source_reader(apt_pkg, cache, verified, output):
+def verified_source_reader(apt_pkg, cache, verified, output, projected=None):
     records = apt_pkg.PackageRecords(cache)
 
     def collect(name, installed):
         source, version = source_tuple(records, name, installed, verified)
-        if source is not None and matches(installed.arch, ARCH):
+        if source is not None and matches(installed.arch, ARCH) and (
+            projected is None or projected.get((name, installed.arch)) == (source, version)
+        ):
             suites = sorted({verified[file.id][0] for file, _ in installed.file_list if file.id in verified})
-            output.append([name, installed.arch, installed.ver_str, source, version, suites])
+            if output is not None:
+                output.append([name, installed.arch, installed.ver_str, source, version, suites])
+            return True
+        return False
 
     return collect
 
@@ -314,7 +377,7 @@ def candidate_monitor(apt_pkg, cache, depcache, verified, evidence):
     return collect
 
 
-def read_apt_snapshot(apt_pkg, allowed, evidence, *, details, official_only, source_matches, monitor_policy=False):
+def read_apt_snapshot(apt_pkg, allowed, evidence, *, details, official_only, source_matches, monitor_policy=False, projected=None):
     apt_pkg.init_config()
     apt_pkg.config.set("Dir::Cache::pkgcache", "")
     apt_pkg.config.set("Dir::Cache::srcpkgcache", "")
@@ -341,15 +404,18 @@ def read_apt_snapshot(apt_pkg, allowed, evidence, *, details, official_only, sou
         running_release = None
     evidence["unproven_installed_count"] = 0
     sources = None
-    if source_matches:
-        sources = verified_source_reader(apt_pkg, cache, verified, evidence.setdefault("archive_sources", []))
+    if source_matches or official_only:
+        sources = verified_source_reader(
+            apt_pkg, cache, verified, evidence.setdefault("archive_sources", []) if source_matches else None,
+            projected,
+        )
     monitor = candidate_monitor(apt_pkg, cache, depcache, verified, evidence.setdefault("policy_candidates", {})) if (
         monitor_policy and depcache is not None
     ) else None
     reports, kernels, running, apt_truncated, kernel_truncated = package_rows(
         cache.packages, candidate_for, verified, apt_pkg.SELSTATE_HOLD, running_release,
         newer=lambda other, current: apt_pkg.version_compare(other, current) > 0, coverage=evidence,
-        archive_sources=sources, monitor_candidate=monitor,
+        archive_sources=sources, monitor_candidate=monitor, public_only=official_only,
     )
     for path, before in ((lists, lists_before), (status_file, status_before)):
         after = path.stat()
