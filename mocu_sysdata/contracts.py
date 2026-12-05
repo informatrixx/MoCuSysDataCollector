@@ -73,7 +73,7 @@ def validate(value, rule=SCHEMA):
         raise ValueError("type")
     if kind == "object":
         properties = rule["properties"]
-        if value.keys() != properties.keys():
+        if not set(rule["required"]).issubset(value) or value.keys() - properties.keys():
             raise ValueError("fields")
         for key, field in value.items():
             validate(field, properties[key])

@@ -1,0 +1,25 @@
+[Unit]
+Description=Refresh Debian security data for the fleet receiver
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=mocu-fleet-receiver
+Group=mocu-fleet-receiver
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.fleet_receiver --config /etc/mocu-sysdata-collector/fleet-receiver.json --state /var/lib/mocu-fleet-receiver refresh-tracker
+StateDirectory=mocu-fleet-receiver
+StateDirectoryMode=0700
+TimeoutStartSec=180
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

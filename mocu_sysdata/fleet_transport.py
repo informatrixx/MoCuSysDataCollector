@@ -1,4 +1,4 @@
-"""Dedicated outbound and inbound OpenPGP processing for fleet v2."""
+"""Dedicated outbound and inbound OpenPGP processing for fleet reports."""
 import base64
 import fcntl
 import hashlib
@@ -15,13 +15,16 @@ from email.utils import format_datetime
 from pathlib import Path
 
 from .contracts import ALIAS, EMAIL, SafeParser, decode, encode, fields, matches, now, path_value, protected_file, timestamp
-from .fleet_contract import FINGERPRINT, MAX_REPORT, validate_report
+from .fleet_contract import FINGERPRINT, report_limit, validate_report
+from .inventory_contract import MAX_INVENTORY_REPORT
 from .mail import atomic_write, state_directory, SUBJECT, UUID_PATTERN
 
 MAX_MIME = 128 * 1024
-MAX_CIPHER = MAX_REPORT + 8192
-MAX_QUEUE_BYTES = 640 * 1024
+MAX_INVENTORY_MIME = 3 * 1024 * 1024
+MAX_QUEUE_BYTES = 13 * 1024 * 1024
 ATTACHMENT = "linux-status-v2.json.pgp"
+INVENTORY_ATTACHMENT = "linux-status-v3.json.pgp"
+CIPHER_OVERHEAD = 8192
 
 
 def fingerprint(value):
@@ -39,12 +42,28 @@ def gpg(home, arguments, payload, limit):
     details = Path(path_value(home)).lstat()
     if not stat.S_ISDIR(details.st_mode) or details.st_uid != os.geteuid() or details.st_mode & 0o077:
         raise ValueError("keyring_permissions")
-    result = subprocess.run(
-        ["/usr/bin/gpg", "--no-options", "--homedir", home, "--batch", "--no-tty", "--no-auto-key-retrieve",
-         "--no-auto-key-import", "--status-fd", "2", "--max-output", str(limit), *arguments],
-        input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12,
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
-    )
+    command = ["/usr/bin/gpg", "--no-options", "--homedir", home, "--batch", "--no-tty", "--no-auto-key-retrieve",
+               "--no-auto-key-import", "--status-fd", "2", "--max-output", str(limit)]
+    credentials = os.environ.get("CREDENTIALS_DIRECTORY")
+    fds = ()
+    try:
+        if credentials:
+            path = Path(path_value(credentials)) / "gpg-passphrase"
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fds = (fd,)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid()) or (
+                info.st_mode & 0o037 or not 1 <= info.st_size <= 4096
+            ):
+                raise ValueError("gpg_credential_permissions")
+            command.extend(["--pinentry-mode", "loopback", "--passphrase-fd", str(fd)])
+        result = subprocess.run(
+            [*command, *arguments], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}, pass_fds=fds,
+        )
+    finally:
+        for fd in fds:
+            os.close(fd)
     if result.returncode or len(result.stdout) > limit:
         raise ValueError("crypto_failed")
     statuses = [line.split()[1:] for line in result.stderr.splitlines() if line.startswith(b"[GNUPG:] ")]
@@ -54,12 +73,13 @@ def gpg(home, arguments, payload, limit):
 def encrypt(report, config):
     validate_report(report)
     payload = encode(report)
-    if len(payload) > MAX_REPORT:
+    limit = report_limit(report["schema_version"])
+    if len(payload) > limit:
         raise ValueError("report_budget")
     data, _ = gpg(config["gpg_home"], [
         "--trust-model", "always", "--compress-algo", "none", "--throw-keyids",
         "--local-user", config["signer"], "--recipient", config["encryption_key"], "--sign", "--encrypt",
-    ], payload, MAX_CIPHER)
+    ], payload, limit + CIPHER_OVERHEAD)
     return data
 
 
@@ -67,22 +87,24 @@ def encrypted_message(report, config):
     if report["host_id"] != config["host_id"]:
         raise ValueError("host_binding")
     data = encrypt(report, config)
+    version = report["schema_version"]
     message = EmailMessage(policy=policy.SMTP)
     message["From"] = config["sender"]
     message["To"] = config["recipient"]
     message["Subject"] = SUBJECT + report["host_id"]
     message["Date"] = format_datetime(timestamp(report["collected_at"]))
     message["Message-ID"] = f"<{report['report_id']}@{config['sender'].split('@')[1]}>"
-    message.set_content("MoCuSysDataCollector v2\n", charset="us-ascii")
-    message.add_attachment(data, maintype="application", subtype="octet-stream", filename=ATTACHMENT)
+    message.set_content(f"MoCuSysDataCollector v{version}\n", charset="us-ascii")
+    filename = INVENTORY_ATTACHMENT if version == 3 else ATTACHMENT
+    message.add_attachment(data, maintype="application", subtype="octet-stream", filename=filename)
     raw = message.as_bytes()
-    if len(raw) > MAX_MIME:
+    if len(raw) > (MAX_INVENTORY_MIME if version == 3 else MAX_MIME):
         raise ValueError("mime_budget")
     return raw
 
 
 def unpack(raw, home, recipient, hosts):
-    if len(raw) > MAX_MIME:
+    if len(raw) > MAX_INVENTORY_MIME:
         raise ValueError("message_budget")
     try:
         message = BytesParser(policy=policy.default).parsebytes(raw)
@@ -92,14 +114,21 @@ def unpack(raw, home, recipient, hosts):
         ):
             raise ValueError("message_shape")
         part = parts[1]
+        filename = part.get_filename()
+        if filename not in (ATTACHMENT, INVENTORY_ATTACHMENT):
+            raise ValueError("message_attachment")
+        version = 3 if filename == INVENTORY_ATTACHMENT else 2
+        limit = report_limit(version)
+        if version == 2 and len(raw) > MAX_MIME:
+            raise ValueError("message_budget")
         encrypted = part.get_payload(decode=True)
-        if part.get_filename() != ATTACHMENT or part.get_content_type() != "application/octet-stream" or (
-            not isinstance(encrypted, bytes) or len(encrypted) > MAX_CIPHER or part.defects
+        if part.get_content_type() != "application/octet-stream" or (
+            not isinstance(encrypted, bytes) or len(encrypted) > limit + CIPHER_OVERHEAD or part.defects
         ):
             raise ValueError("message_attachment")
     except (TypeError, AttributeError) as error:
         raise ValueError("message_shape") from error
-    plaintext, statuses = gpg(home, ["--decrypt"], encrypted, MAX_REPORT)
+    plaintext, statuses = gpg(home, ["--decrypt"], encrypted, limit)
     names = {status[0] for status in statuses if status}
     valid = [status for status in statuses if len(status) >= 11 and status[0] == b"VALIDSIG"]
     if len(valid) != 1 or b"DECRYPTION_OKAY" not in names or names & {
@@ -108,6 +137,8 @@ def unpack(raw, home, recipient, hosts):
         raise ValueError("invalid_signature")
     report = decode(plaintext)
     validate_report(report)
+    if report["schema_version"] != version:
+        raise ValueError("attachment_version_mismatch")
     host = hosts.get(report["host_id"])
     if host is None or valid[0][-1].decode("ascii") != host["signer"] or (
         str(message["From"]).casefold() != host["sender"].casefold()
@@ -172,7 +203,7 @@ def read_queue(directory, route, instant):
             raise ValueError("queue_entry")
         if entry["tries"] < 3 and timedelta(0) <= instant - stamp < timedelta(hours=72):
             raw = base64.b64decode(entry["mime"], validate=True)
-            if len(raw) > MAX_MIME:
+            if len(raw) > MAX_INVENTORY_MIME:
                 raise ValueError("queue_message")
             pending.append(entry)
     state["pending"] = pending
@@ -227,7 +258,7 @@ def main():
     try:
         config = config_for(private_config(args.config))
         try:
-            raw = protected_file(args.report.absolute(), config["collector_uid"], MAX_REPORT)
+            raw = protected_file(args.report.absolute(), config["collector_uid"], MAX_INVENTORY_REPORT)
             report = decode(raw)
             validate_report(report)
         except FileNotFoundError:

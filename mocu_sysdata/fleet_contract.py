@@ -1,6 +1,7 @@
 """Closed fleet contracts shared by producers, collector and receiver."""
+from datetime import timedelta
 
-from .contracts import ALIAS, SCHEMA as V1, UTC_TIME, validate
+from .contracts import ALIAS, SCHEMA as V1, UTC_TIME, timestamp, validate
 
 MAX_REPORT = 64 * 1024
 MAX_ROWS = 16
@@ -208,11 +209,95 @@ def section(records=(), status=None, omitted=0):
     }
 
 
+def report_schema(version):
+    if type(version) is not int:
+        raise ValueError("schema_version")
+    if version == 2:
+        return SCHEMA
+    if version != 3:
+        raise ValueError("schema_version")
+    from .inventory_contract import INVENTORY
+    from .monitoring_contract import MONITORING
+
+    return {
+        **SCHEMA, "title": "MoCuSysDataCollector status and inventory report v3",
+        "properties": {**SCHEMA["properties"], "schema_version": enum(3), "inventory": INVENTORY,
+                       "monitoring": MONITORING},
+        "required": [*SCHEMA["required"], "inventory"],
+    }
+
+
+def report_limit(version):
+    if version == 3:
+        from .inventory_contract import MAX_INVENTORY_REPORT
+        return MAX_INVENTORY_REPORT
+    return MAX_REPORT
+
+
 def validate_report(report):
-    validate(report, SCHEMA)
+    if not isinstance(report, dict):
+        raise ValueError("report_shape")
+    version = report.get("schema_version")
+    validate(report, report_schema(version))
     if any(report[key] != report["legacy"][key] for key in ("host_id", "report_id", "collected_at", "environment")):
         raise ValueError("report_binding")
     for group in report["modules"].values():
         aliases = [row["alias"] for row in group["records"]]
         if len(set(aliases)) != len(aliases):
             raise ValueError("duplicate_alias")
+    if version == 3:
+        if "monitoring" in report:
+            monitoring = report["monitoring"]
+            collected = timestamp(report["collected_at"])
+            observed = [monitoring["system"]] if monitoring["system"] is not None else []
+            for name in ("services", "timers", "mounts", "interfaces"):
+                if len({row["alias"] for row in monitoring[name]}) != len(monitoring[name]):
+                    raise ValueError("monitoring_duplicate")
+                observed.extend(monitoring[name])
+            for row in observed:
+                taken = timestamp(row["observed_at"])
+                if abs(taken - collected) > timedelta(minutes=5) or any(
+                    timestamp(value) > taken + timedelta(minutes=5) for key, value in row.items()
+                    if value is not None and (key.endswith("_at") or key == "active_since") and key != "next_trigger_at"
+                ):
+                    raise ValueError("monitoring_timestamp")
+            if "cron" in monitoring:
+                from .cron import validate_schedules
+
+                cron = monitoring["cron"]
+                if len({row["alias"] for row in cron}) != len(cron):
+                    raise ValueError("cron_duplicate")
+                for row in cron:
+                    validate_schedules(row)
+                    at = row["observed_at"]
+                    partial = bool(row["omitted"] or row["unsupported"])
+                    if row["status"] in ("error", "not_available"):
+                        if at is not None or partial or row["schedules"]:
+                            raise ValueError("cron_status")
+                    elif at is None or timestamp(at) > collected + timedelta(minutes=5) or (
+                        row["status"] != "stale" and (row["status"] == "partial") != partial
+                    ):
+                        raise ValueError("cron_status")
+            candidates = monitoring["apt"]["candidates"]
+            if len({(row["package"], row["arch"]) for row in candidates}) != len(candidates):
+                raise ValueError("candidate_duplicate")
+        packages = report["inventory"]["packages"]
+        rows = packages["entries"]
+        if packages["count"] != len(rows) or len({(row["package"], row["arch"]) for row in rows}) != len(rows):
+            raise ValueError("package_inventory_count")
+        if packages["status"] == "ok" and packages["observed_at"] is None or (
+            packages["status"] == "not_configured" and (rows or packages["observed_at"] is not None)
+        ):
+            raise ValueError("package_inventory_status")
+        snapshot = report["inventory"]["docker"]["snapshot"]
+        if snapshot is not None:
+            containers = snapshot["containers"]
+            if len({item["alias"] for item in containers}) != len(containers):
+                raise ValueError("container_inventory_alias")
+            for container in containers:
+                mounts = container["mounts"]
+                aliases = {mount["alias"] for mount in mounts}
+                if len(aliases) != len(mounts) or any(
+                    mount["parent_alias"] is not None and mount["parent_alias"] not in aliases for mount in mounts
+                ):
+                    raise ValueError("mount_inventory_alias")

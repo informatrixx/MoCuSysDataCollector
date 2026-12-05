@@ -19,4 +19,6 @@ msmtp*.conf
 report.json
 report-*.json
 !/docs/report-v2.schema.json
+!/docs/report-v3.schema.json
 test-inbox/
+/bix/node_modules/

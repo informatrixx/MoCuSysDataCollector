@@ -2,15 +2,19 @@
 import fcntl
 import os
 from datetime import timedelta
+from pathlib import Path
 
 from .contracts import decode, encode, fields, matches, now, protected_file, timestamp, ALIAS
 from .fleet import native_rows
 from .mail import atomic_write, state_directory
+from .metrics import number, read_text
+from .monitoring_contract import INTERFACE_COUNTERS, SYSTEM_COUNTERS
 
 LIMIT = 96
 MAX_BYTES = 192 * 1024
 WINDOW = timedelta(hours=24)
 MAX_GAP = timedelta(minutes=45)
+BOOT_ID = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
 
 
 def read_samples(directory):
@@ -23,7 +27,12 @@ def read_samples(directory):
         raise ValueError("sample_limit")
     previous = None
     for row in rows:
-        fields(row, ("at", "cpu_bp", "uptime", "interfaces"))
+        base = ("at", "cpu_bp", "uptime", "interfaces")
+        enhanced = ("boot", "system_counters", "interface_counters", "ifindexes")
+        if isinstance(row, dict) and "boot" in row:
+            fields(row, (*base, *enhanced, "bond_active") if "bond_active" in row else (*base, *enhanced))
+        else:
+            fields(row, base)
         observed = timestamp(row["at"])
         if previous is not None and observed <= previous:
             raise ValueError("sample_order")
@@ -39,7 +48,74 @@ def read_samples(directory):
                 type(value) is not int or not 0 <= value < 2**63 for value in direction
             ):
                 raise ValueError("sample_interface")
+        if "boot" in row:
+            if row["boot"] is not None and not matches(row["boot"], BOOT_ID):
+                raise ValueError("sample_boot")
+            counters_for(row["system_counters"], SYSTEM_COUNTERS)
+            for key in ("interface_counters", "ifindexes"):
+                if not isinstance(row[key], dict) or set(row[key]) - row["interfaces"].keys():
+                    raise ValueError("sample_interface_subset")
+            for counter in row["interface_counters"].values():
+                counters_for(counter, INTERFACE_COUNTERS)
+            if any(type(idx) is not int or not 1 <= idx < 2**31 for idx in row["ifindexes"].values()):
+                raise ValueError("sample_ifindex")
+            if "bond_active" in row and (not isinstance(row["bond_active"], dict) or set(row["bond_active"]) -
+                row["interfaces"].keys() or any(type(idx) is not int or not 1 <= idx < 2**31
+                                               for idx in row["bond_active"].values())):
+                raise ValueError("sample_bond")
     return rows
+
+
+def counters_for(values, keys):
+    fields(values, keys)
+    if any(value is not None and (type(value) is not int or not 0 <= value < 2**63) for value in values.values()):
+        raise ValueError("sample_counter")
+
+
+def current_boot():
+    try:
+        value = read_text("/proc/sys/kernel/random/boot_id", 64).strip()
+        return value if matches(value, BOOT_ID) else None
+    except (OSError, ValueError):
+        return None
+
+
+def interface_indexes(names):
+    result = {}
+    for alias, name in names.items():
+        try:
+            idx = number(Path("/sys/class/net") / name / "ifindex")
+            if 1 <= idx < 2**31:
+                result[alias] = idx
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+def bonds(names):
+    observed = {}
+    for alias, name in names.items():
+        base = Path("/sys/class/net") / name / "bonding"
+        try:
+            members = read_text(base / "slaves", 1024).split()
+            if len(members) > 64 or not all(matches(member, r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}") for member in members):
+                continue
+        except (OSError, ValueError):
+            continue
+        up = active_index = None
+        try:
+            up = sum(number(Path("/sys/class/net") / member / "carrier") == 1 for member in members)
+        except (OSError, ValueError):
+            pass
+        try:
+            active = read_text(base / "active_slave", 64).strip()
+            if active in members:
+                idx = number(Path("/sys/class/net") / active / "ifindex")
+                active_index = idx if 1 <= idx < 2**31 else None
+        except (OSError, ValueError):
+            pass
+        observed[alias] = (len(members), up, active_index)
+    return observed
 
 
 def save_sample(directory, options):
@@ -66,6 +142,16 @@ def save_sample(directory, options):
             "interfaces": {entry["alias"]: [entry["values"]["rx_bytes"], entry["values"]["tx_bytes"]]
                            for entry in interfaces if entry["status"] == "ok"},
         }
+        if options.get("monitoring") is not None:
+            ids = interface_indexes(options["interfaces"])
+            row.update(
+                boot=current_boot(), system_counters={key: values.get(key) for key in SYSTEM_COUNTERS},
+                interface_counters={entry["alias"]: {key: entry["values"][key] for key in INTERFACE_COUNTERS}
+                                    for entry in interfaces if entry["alias"] in row["interfaces"]},
+                ifindexes={alias: idx for alias, idx in ids.items() if alias in row["interfaces"]},
+                bond_active={alias: values[2] for alias, values in bonds(options["interfaces"]).items()
+                             if alias in row["interfaces"] and values[2] is not None},
+            )
         rows = [*rows, row][-LIMIT:]
         while len(rows) > 1 and len(encode(rows)) > MAX_BYTES:
             rows.pop(0)
@@ -110,3 +196,77 @@ def summarize(directory, instant, system, interfaces):
         if row["issues"] and row["status"] == "ok":
             row["status"] = "partial"
     return system, interfaces
+
+
+def counter_window(rows, keys):
+    """Use a contiguous, identified series ending in the current snapshot."""
+    series = []
+    reset = False
+    for observed, identity, values in rows:
+        if identity is None or any(values.get(key) is None for key in keys):
+            series = []
+            continue
+        if series:
+            at, current_id, previous = series[-1]
+            if observed <= at or observed - at > MAX_GAP:
+                series = []
+            elif identity != current_id or any(values[key] < previous[key] for key in keys):
+                reset = True
+                series = []
+        series.append((observed, identity, values))
+    available = len(series) >= 2
+    return {
+        "samples": len(series), "window_seconds": int((series[-1][0] - series[0][0]).total_seconds()) if available else None,
+        "counter_reset": True if reset else False if available else None,
+        **{f"{key}_delta": series[-1][2][key] - series[0][2][key] if available else None for key in keys},
+    }
+
+
+def monitoring_windows(directory, instant, system, interfaces, interface_names):
+    from .monitoring import observation
+
+    try:
+        rows = [row for row in read_samples(directory) if "boot" in row
+                and instant - WINDOW <= timestamp(row["at"]) < instant] if directory else []
+    except (OSError, ValueError, RecursionError):
+        rows = []
+    # Reserve one slot for the current snapshot in both reported windows.
+    rows = rows[-(LIMIT - 1):]
+    boot = current_boot()
+    boot_changed = None if not rows or rows[-1]["boot"] is None or boot is None else any(
+        row["boot"] is not None and row["boot"] != boot for row in rows
+    )
+    instant = timestamp(now())
+    cpu = None
+    if system:
+        series = [(timestamp(row["at"]), row["boot"], row["system_counters"]) for row in rows]
+        stats = counter_window([*series, (instant, boot, system[0]["values"])], SYSTEM_COUNTERS)
+        cpu = observation("system", "ok" if stats["window_seconds"] is not None else "partial", (),
+                          boot_changed=boot_changed, **stats)
+    device_ids = interface_indexes(interface_names)
+    bonding = bonds(interface_names)
+    net = []
+    for row in interfaces:
+        alias, values = row["alias"], row["values"]
+        identity = (boot, device_ids[alias]) if boot and alias in device_ids else None
+        series = []
+        for sample in rows:
+            idx = sample["ifindexes"].get(alias)
+            device = (sample["boot"], idx) if sample["boot"] and idx else None
+            series.append((timestamp(sample["at"]), device, sample["interface_counters"].get(alias, {})))
+        stats = counter_window([*series, (instant, identity, values)], INTERFACE_COUNTERS)
+        status = "not_available" if row["status"] in ("error", "not_available") else (
+            "ok" if stats["window_seconds"] is not None else "partial"
+        )
+        members, up, active = bonding.get(alias, (None, None, None))
+        failover = None
+        if identity and active is not None and rows:
+            previous = rows[-1]
+            old = previous.get("bond_active", {}).get(alias)
+            if old is not None and (previous["boot"], previous["ifindexes"].get(alias)) == identity and (
+                instant - timestamp(previous["at"]) <= MAX_GAP
+            ):
+                failover = active != old
+        net.append(observation(alias, status, (), carrier=values["carrier"], state=values["state"], mtu=values["mtu"],
+                               bond_members=members, bond_members_up=up, bond_failover=failover, **stats))
+    return cpu, net

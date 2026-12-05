@@ -8,16 +8,19 @@ from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
 
-from . import debian_advisories
+from . import debian_advisories, debian_tracker
 from .contracts import ALIAS, EMAIL, SafeParser, decode, encode, fields, matches, now, path_value, timestamp
 from .debian_apt import archive_freshness
+from .debian_versions import backend as version_backend, compare as version_compare
 from .fleet_contract import MAX_EXPORT_AGE, missing_expected_fields, validate_report
-from .fleet_transport import MAX_MIME, fingerprint, private_config, unpack
+from .fleet_transport import MAX_INVENTORY_MIME, fingerprint, private_config, unpack
 from .mail import state_directory
 
 MAX_HOSTS = 128
 MAX_FINDINGS = 512
 MAX_REPORTS_PER_HOST = 512
+MAX_REPORT_BYTES_PER_HOST = 16 * 1024 * 1024
+MAX_REPLAY_IDS_PER_HOST = 8192
 REPLAY_AGE = timedelta(hours=72)
 FUTURE = timedelta(minutes=5)
 IMAGE_SCAN_MAX_AGE = timedelta(hours=36)
@@ -30,8 +33,10 @@ LIMIT_RANGES = {"disk_used_bp": (1, 10000), "disk_growth_days": (1, 365),
 def config_for(config):
     if not isinstance(config, dict):
         raise ValueError("config_type")
-    config = {"advisory_file": None, **config}
-    fields(config, ("recipient", "gpg_home", "retention_days", "hosts", "advisory_file"))
+    config = {"advisory_file": None, "notify_sandbox": False, **config}
+    fields(config, ("recipient", "gpg_home", "retention_days", "hosts", "advisory_file", "notify_sandbox"))
+    if type(config["notify_sandbox"]) is not bool:
+        raise ValueError("sandbox_notification")
     if not matches(config["recipient"], EMAIL):
         raise ValueError("address")
     path_value(config["gpg_home"])
@@ -46,8 +51,9 @@ def config_for(config):
     for alias, host in hosts.items():
         if not isinstance(host, dict):
             raise ValueError("host_config")
-        host = {"limits": {}, **host}
-        fields(host, ("sender", "signer", "environment", "expected_interval_seconds", "backup_max_age_seconds", "limits"))
+        host = {"limits": {}, "monitoring": None, **host}
+        fields(host, ("sender", "signer", "environment", "expected_interval_seconds", "backup_max_age_seconds", "limits",
+                      "monitoring"))
         if not matches(alias, ALIAS) or not matches(host["sender"], EMAIL) or not fingerprint(host["signer"]) or (
             host["signer"] in signers or host["environment"] not in ("sandbox", "production")
         ):
@@ -62,9 +68,34 @@ def config_for(config):
             lower, upper = LIMIT_RANGES[key]
             if type(value) is not int or not lower <= value <= upper:
                 raise ValueError("host_threshold")
+        if host["monitoring"] is not None:
+            from .monitor_assessment import host_policy
+            host["monitoring"] = host_policy(host["monitoring"])
         hosts[alias] = {**host, "limits": {**DEFAULT_LIMITS, **limits}}
         signers.add(host["signer"])
+    environment_for(config)
     return config
+
+
+def environment_for(config):
+    environments = {host["environment"] for host in config["hosts"].values()}
+    if len(environments) != 1 or environments - {"sandbox", "production"}:
+        raise ValueError("mixed_receiver_environment")
+    return next(iter(environments))
+
+
+def bind_environment(db, config):
+    environment = environment_for(config)
+    existing = db.execute("SELECT value FROM receiver_state WHERE key='environment'").fetchone()
+    if existing is None:
+        history = db.execute("SELECT DISTINCT json_extract(CAST(json AS TEXT),'$.environment') FROM reports")
+        if any(row[0] != environment for row in history):
+            raise ValueError("receiver_environment_history")
+        db.execute("INSERT OR IGNORE INTO receiver_state VALUES ('environment',?)", (environment,))
+        existing = db.execute("SELECT value FROM receiver_state WHERE key='environment'").fetchone()
+    if existing != (environment,):
+        raise ValueError("receiver_environment")
+    return environment
 
 
 @contextmanager
@@ -84,6 +115,13 @@ def database(directory):
             PRIMARY KEY (host, report_id)
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS report_timeline ON reports(host, at DESC)")
+        db.execute("CREATE TABLE IF NOT EXISTS receiver_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS host_delivery (host TEXT PRIMARY KEY, at TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, details BLOB NOT NULL)")
+        db.execute("""CREATE TABLE IF NOT EXISTS report_replay (
+            host TEXT NOT NULL, report_id TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(host,report_id)
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS replay_expiration ON report_replay(at)")
         yield db
 
 
@@ -103,15 +141,28 @@ def store(db, report, config, instant):
         instant - min(REPLAY_AGE, timedelta(days=config["retention_days"])) <= observed <= instant + FUTURE
     ):
         raise ValueError("report_stale_future_or_unknown")
-    db.execute("BEGIN IMMEDIATE")
-    expire(db, instant, config["retention_days"])
-    cursor = db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?, ?)",
-                        (report["host_id"], report["report_id"], report["collected_at"], encode(report)))
-    inserted = cursor.rowcount == 1
-    db.execute("""DELETE FROM reports WHERE host = ? AND report_id IN (
-        SELECT report_id FROM reports WHERE host = ? ORDER BY at DESC LIMIT -1 OFFSET ?
-    )""", (report["host_id"], report["host_id"], MAX_REPORTS_PER_HOST))
-    db.commit()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        bind_environment(db, config)
+        expire(db, instant, config["retention_days"])
+        db.execute("DELETE FROM report_replay WHERE at < ?", (cutoff(instant, REPLAY_AGE),))
+        identity = (report["host_id"], report["report_id"], report["collected_at"])
+        seen = db.execute("INSERT OR IGNORE INTO report_replay VALUES (?, ?, ?)", identity)
+        inserted = False
+        if seen.rowcount == 1:
+            count, = db.execute("SELECT COUNT(*) FROM report_replay WHERE host=?", (report["host_id"],)).fetchone()
+            if count > MAX_REPLAY_IDS_PER_HOST:
+                raise ValueError("replay_storage_limit")
+            cursor = db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?, ?)", (*identity, encode(report)))
+            inserted = cursor.rowcount == 1
+        db.execute("""INSERT INTO host_delivery VALUES (?,?) ON CONFLICT(host) DO UPDATE SET at=MAX(at,excluded.at)""",
+                   (report["host_id"], instant.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        db.execute("""DELETE FROM reports WHERE host = ? AND report_id IN (
+            SELECT report_id FROM (
+                SELECT report_id, ROW_NUMBER() OVER timeline AS position, SUM(length(json)) OVER timeline AS bytes
+                FROM reports WHERE host = ? WINDOW timeline AS (ORDER BY at DESC, report_id DESC)
+            ) WHERE position > ? OR bytes > ?
+        )""", (report["host_id"], report["host_id"], MAX_REPORTS_PER_HOST, MAX_REPORT_BYTES_PER_HOST))
     return inserted
 
 
@@ -359,13 +410,13 @@ def findings(report, earlier, host, policy, instant, advisories=None):
     unproven = max(unproven_counts, default=None)
     missing_versions = sum(row["installed"] is None for row in apt["packages"])
     coverage_gaps = apt["truncated"] or missing_versions > 0 or unproven != 0
+    if indexes_current and version_backend() is None:
+        indexes_current = False
     if indexes_current:
-        import apt_pkg
-        apt_pkg.init_system()
         for row in apt["packages"]:
             installed = row["installed"]
             if installed:
-                newer = [version for version in row["security_versions"] if apt_pkg.version_compare(version, installed) > 0]
+                newer = [version for version in row["security_versions"] if version_compare(version, installed) > 0]
                 if newer:
                     add("security_update", "apt", "packages",
                         {"package": row["package"], "installed": installed, "security_versions": newer,
@@ -380,14 +431,18 @@ def findings(report, earlier, host, policy, instant, advisories=None):
         }, uncertain=True)
     if advisories is not None:
         for match in debian_advisories.affected(report, advisories):
-            add("advisory_match", "apt", "packages", match, uncertain=not indexes_current or coverage_gaps)
+            add("advisory_match", "apt", "packages", match, uncertain=(
+                not indexes_current or coverage_gaps or match.get("origin_unverified", False)
+            ))
     return result
 
 
-def assess(db, config, instant):
+def assess(db, config, instant, *, tracker=None):
+    bind_environment(db, config)
     expire(db, instant, config["retention_days"])
     db.commit()
     results = []
+    package_assessments = []
     advisories = None
     advisory_file = config.get("advisory_file")
     if advisory_file:
@@ -402,6 +457,10 @@ def assess(db, config, instant):
         )]
         if past:
             results.extend(findings(past[0], past[1:], host, profile, instant, advisories))
+            package_assessments.append({
+                "host_id": host, "report_id": past[0]["report_id"], "collected_at": past[0]["collected_at"],
+                "analysis": debian_tracker.evaluate(past[0], tracker),
+            })
         else:
             severity, recommendation, benefit = ACTIONS["report_missing"]
             results.append({
@@ -414,28 +473,101 @@ def assess(db, config, instant):
     priority = {"high": 0, "medium": 1, "info": 2}
     results.sort(key=lambda result: (priority[result["severity"]], result["host_id"], result["module"], result["alias"]))
     return {"schema_version": 1, "assessed_at": instant.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "debian_tracker_status": "ok" if tracker is not None else "not_available",
+            "package_security": package_assessments,
             "advisory_status": "not_configured" if not advisory_file else "ok" if advisories is not None else "not_available",
             "findings": results[:MAX_FINDINGS], "omitted": max(0, len(results) - MAX_FINDINGS)}
+
+
+def latest_report(db, host, instant):
+    latest = db.execute(
+        "SELECT json FROM reports WHERE host=? AND at<=? ORDER BY at DESC, report_id DESC LIMIT 1",
+        (host, instant.strftime("%Y-%m-%dT%H:%M:%SZ")),
+    ).fetchone()
+    return decode(latest[0]) if latest is not None else {}
+
+
+def available_tracker(directory, instant):
+    try:
+        return debian_tracker.load_snapshot(directory, instant)
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def main():
     parser = SafeParser(prog="mocu-fleet-receiver")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--state", type=Path, required=True)
-    parser.add_argument("action", choices=("ingest", "assess"))
+    parser.add_argument("--host")
+    parser.add_argument("--offset", type=int)
+    parser.add_argument("--route-result", choices=("ok", "error"))
+    parser.add_argument("action", choices=("ingest", "assess", "inventory", "refresh-tracker", "package-security",
+                                          "monitor", "route-status"))
     args = parser.parse_args()
     try:
         config = config_for(private_config(args.config))
         instant = timestamp(now())
+        if args.offset is not None and (args.action != "package-security" or args.offset < 0):
+            raise ValueError("findings_offset")
+        if (args.route_result is None) != (args.action != "route-status"):
+            raise ValueError("route_result")
         if args.action == "ingest":
-            raw = sys.stdin.buffer.read(MAX_MIME + 1)
+            raw = sys.stdin.buffer.read(MAX_INVENTORY_MIME + 1)
             report = unpack(raw, config["gpg_home"], config["recipient"], config["hosts"])
             with database(args.state) as db:
                 inserted = store(db, report, config, instant)
             print("report_received" if inserted else "report_duplicate")
-        else:
+        elif args.action == "assess":
+            tracker = available_tracker(args.state, instant)
             with database(args.state) as db:
-                sys.stdout.buffer.write(encode(assess(db, config, instant)) + b"\n")
+                sys.stdout.buffer.write(encode(assess(db, config, instant, tracker=tracker)) + b"\n")
+        elif args.action in ("monitor", "route-status"):
+            from .monitor_assessment import monitor, record_route
+            with database(args.state) as db:
+                if args.action == "route-status":
+                    record_route(db, config, instant, args.route_result)
+                    print("route_evidence_recorded")
+                else:
+                    tracker = available_tracker(args.state, instant)
+                    sys.stdout.buffer.write(encode(monitor(db, config, instant, tracker)) + b"\n")
+        elif args.action == "refresh-tracker":
+            from .monitor_assessment import state_put
+            with database(args.state) as db:
+                bind_environment(db, config)
+                scope = debian_tracker.scope_for(
+                    report for host in config["hosts"] if (report := latest_report(db, host, instant))
+                    and instant - timestamp(report["collected_at"]) <= timedelta(
+                        seconds=config["hosts"][host]["expected_interval_seconds"]
+                    )
+                )
+            try:
+                snapshot = debian_tracker.fetch_snapshot(scope, instant)
+                debian_tracker.save_snapshot(args.state, snapshot)
+            except (OSError, ValueError, EOFError, RecursionError, subprocess.SubprocessError):
+                with database(args.state) as db:
+                    bind_environment(db, config)
+                    state_put(db, "tracker_refresh", {"status": "error", "at": now()})
+                raise ValueError("tracker_refresh_failed")
+            with database(args.state) as db:
+                bind_environment(db, config)
+                state_put(db, "tracker_refresh", {"status": "ok", "at": now()})
+            print("tracker_updated")
+        else:
+            if args.host not in config["hosts"]:
+                raise ValueError("host_selector")
+            with database(args.state) as db:
+                bind_environment(db, config)
+                expire(db, instant, config["retention_days"])
+                report = latest_report(db, args.host, instant)
+            if "inventory" not in report:
+                raise ValueError("inventory_unavailable")
+            output = {key: report[key] for key in ("host_id", "report_id", "collected_at")}
+            if args.action == "inventory":
+                output["inventory"] = report["inventory"]
+            else:
+                tracker = available_tracker(args.state, instant)
+                output["analysis"] = debian_tracker.evaluate(report, tracker, offset=args.offset or 0)
+            sys.stdout.buffer.write(encode(output) + b"\n")
         return 0
     except (OSError, ValueError, RecursionError, ImportError, sqlite3.Error, subprocess.SubprocessError):
         print("receiver_operation_failed", file=sys.stderr)

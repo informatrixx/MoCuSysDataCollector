@@ -2,6 +2,7 @@
 import math
 import re
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -102,14 +103,28 @@ def kernel_hardware(sensor=None, temperature_channel=None, raid=None):
 
 
 def network_check(target):
-    fields(target, ("name", "port"))
-    name, port = target["name"], target["port"]
-    if not matches(name, r"[a-zA-Z0-9][a-zA-Z0-9.\-]{0,252}") or type(port) is not int or not 1 <= port <= 65535:
+    if not isinstance(target, dict):
         raise ValueError("network_target")
+    target = {"mode": "tcp", **target}
+    mode = target["mode"]
+    if mode in ("route4", "route6", "clock"):
+        fields(target, ("mode",))
+        return route_clock_check(mode)
+    if mode not in ("dns", "tcp"):
+        raise ValueError("network_target")
+    fields(target, ("mode", "name") if mode == "dns" else ("mode", "name", "port"))
+    name, port = target["name"], target.get("port")
+    if not matches(name, r"[a-zA-Z0-9][a-zA-Z0-9.\-]{0,252}") or (
+        mode == "tcp" and (type(port) is not int or not 1 <= port <= 65535)
+    ):
+        raise ValueError("network_target")
+    started = time.monotonic()
     try:
         addresses = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
     except OSError:
         return {"dns_ok": False}
+    if mode == "dns":
+        return {"dns_ok": bool(addresses), "latency_microseconds": math.ceil((time.monotonic() - started) * 1e6)}
     started = time.monotonic()
     for family, kind, protocol, _, address in addresses[:4]:
         remaining = 2 - (time.monotonic() - started)
@@ -124,6 +139,28 @@ def network_check(target):
         except OSError:
             continue
     return {"dns_ok": True, "reachable": False}
+
+
+def route_clock_check(mode):
+    if mode == "clock":
+        from .metrics import dbus
+
+        value = dbus("get-property", "org.freedesktop.timedate1", "/org/freedesktop/timedate1",
+                     "org.freedesktop.timedate1", "NTPSynchronized")
+        observed = value[0] if isinstance(value, list) and len(value) == 1 else value
+        return {"clock_synchronized": observed if type(observed) is bool else None}
+    family = "-4" if mode == "route4" else "-6"
+    result = subprocess.run(["/usr/bin/ip", "-j", family, "route", "show", "default"],
+                            capture_output=True, timeout=2, check=True)
+    if len(result.stdout) > 16384:
+        raise ValueError("route_output")
+    rows = decode(result.stdout)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("route_result")
+    return {"default_route": any(
+        row.get("dst") == "default" and row.get("type", "unicast") == "unicast"
+        and "linkdown" not in row.get("flags", ()) for row in rows
+    )}
 
 
 def main():
@@ -154,7 +191,7 @@ def main():
             values = network_check(config[args.alias])
         publish(module, args.alias, {"observed_at": now(), "window_seconds": 0, "values": values})
         return 0
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         print("fleet_source_failed", file=sys.stderr)
         return 1
 

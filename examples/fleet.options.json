@@ -2,6 +2,9 @@
   "sample_seconds": 2,
   "system": true,
   "legacy_apt_view": false,
+  "debian_archive_view": false,
+  "installed_packages": false,
+  "docker_inventory": false,
   "interfaces": {},
   "services": {},
   "exports": {}

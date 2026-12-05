@@ -4,6 +4,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from .contracts import ARCH, PACKAGE, VERSION, decode, fields, matches, protected_file, timestamp
+from .debian_versions import backend, compare
 
 MAX_FEED = 512 * 1024
 MAX_ROWS = 4096
@@ -49,11 +50,14 @@ def load(path, instant):
 
 
 def affected(report, catalog):
-    import apt_pkg
-
-    apt_pkg.init_system()
+    if backend() is None:
+        return
     release = report["legacy"]["os"]["version_id"]
-    for row in report["legacy"]["apt"]["packages"]:
+    inventory = report.get("inventory", {}).get("packages", {})
+    installed_rows = inventory.get("entries", []) if inventory.get("status") == "ok" else []
+    archive_rows = report["legacy"]["apt"]["packages"]
+    proven = {(row["package"], row["arch"], row["installed"]) for row in archive_rows}
+    for row in installed_rows or archive_rows:
         installed = row["installed"]
         if installed is None:
             continue
@@ -62,6 +66,9 @@ def affected(report, catalog):
             continue
         key = (release, suite, row["arch"], row["package"])
         for advisory in catalog.get(key, ()):
-            if apt_pkg.version_compare(installed, advisory["fixed_version"]) < 0:
-                yield {"advisory": advisory["advisory"], "package": row["package"], "track": suite,
-                       "installed": installed, "fixed_version": advisory["fixed_version"]}
+            if compare(installed, advisory["fixed_version"]) < 0:
+                result = {"advisory": advisory["advisory"], "package": row["package"], "track": suite,
+                          "installed": installed, "fixed_version": advisory["fixed_version"]}
+                if (row["package"], row["arch"], installed) not in proven:
+                    result["origin_unverified"] = True
+                yield result

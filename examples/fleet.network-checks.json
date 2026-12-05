@@ -1,3 +1,7 @@
 {
-  "endpoint-01": { "name": "endpoint.example.invalid", "port": 443 }
+  "endpoint-01": { "name": "endpoint.example.invalid", "port": 443 },
+  "resolver": { "mode": "dns", "name": "endpoint.example.invalid" },
+  "route-v4": { "mode": "route4" },
+  "route-v6": { "mode": "route6" },
+  "clock": { "mode": "clock" }
 }

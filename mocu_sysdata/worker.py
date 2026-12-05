@@ -7,7 +7,10 @@ from .contracts import MAX_INPUT, decode, encode
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("apt", "disk", "system", "interfaces", "disk_v2", "services", "clock"):
+    if len(sys.argv) != 2 or sys.argv[1] not in (
+        "apt", "disk", "system", "interfaces", "disk_v2", "services", "clock", "package_inventory",
+        "monitor_services", "monitor_timers", "monitor_mounts", "monitor_cron",
+    ):
         return 2
     output = os.dup(1)
     with os.fdopen(output, "wb") as result, open(os.devnull, "wb") as discard:
@@ -20,9 +23,27 @@ def main():
             options = decode(raw)
             source = sys.argv[1]
             if source == "apt":
-                data = read_apt(options["codenames"], details=True) if isinstance(options, dict) else read_apt(options)
+                if isinstance(options, dict):
+                    data = read_apt(options["codenames"], details=True, official_only=options.get("official_only", False),
+                                    source_matches=options.get("source_matches", False),
+                                    monitor_policy=options.get("monitor_policy", False))
+                else:
+                    data = read_apt(options)
             elif source == "disk":
                 data = read_disks(options)
+            elif source == "package_inventory":
+                from .fleet_inventory import read_packages
+                data = read_packages()
+            elif source == "monitor_cron":
+                from .cron import read_sources
+
+                data = read_sources(options)
+            elif source.startswith("monitor_"):
+                from . import monitoring
+
+                reader = {"monitor_services": monitoring.services, "monitor_timers": monitoring.timers,
+                          "monitor_mounts": monitoring.mounts}[source]
+                data = reader(options)
             else:
                 from .metrics import dbus, system_metrics, interface_metrics, disk_metrics, service_metrics
 

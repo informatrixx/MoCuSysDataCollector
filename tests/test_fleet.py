@@ -1,4 +1,6 @@
 import os
+import io
+import time
 import shutil
 import stat
 import subprocess
@@ -13,7 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mocu_sysdata import fleet, fleet_contract as contract, fleet_receiver as receiver, fleet_transport as transport
-from mocu_sysdata import debian_advisories, fleet_sources, metrics, sampling
+from mocu_sysdata import (
+    debian_advisories, debian_apt, debian_tracker, docker_inventory, fleet_inventory, fleet_sources, metrics, sampling,
+)
 from mocu_sysdata.collectors import collect
 from mocu_sysdata.contracts import decode, encode, now, protected_file, timestamp
 
@@ -45,11 +49,46 @@ def measured(report, module, alias, *, at=None, expected=None, **values):
 class FleetContractTests(unittest.TestCase):
     def test_examples_and_versioned_schema_match_runtime(self):
         for name, validator in (("fleet.options.json", fleet.options_for),
+                                ("fleet.monitoring.options.json", fleet.options_for),
                                 ("fleet.transport.json", transport.config_for),
-                                ("fleet.receiver.json", receiver.config_for)):
+                                ("fleet.receiver.json", receiver.config_for),
+                                ("fleet.monitoring.receiver.json", receiver.config_for)):
             validator(decode((SOURCE_DIR / "examples" / name).read_bytes()))
         self.assertEqual(contract.SCHEMA, decode((SOURCE_DIR / "docs/report-v2.schema.json").read_bytes()))
+        inventory_schema = decode((SOURCE_DIR / "docs/report-v3.schema.json").read_bytes())
+        for field in ("legacy", "modules"):
+            self.assertEqual(inventory_schema["properties"][field],
+                             {"$ref": f"report-v2.schema.json#/properties/{field}"})
+            inventory_schema["properties"][field] = contract.SCHEMA["properties"][field]
+        self.assertEqual(contract.report_schema(3), inventory_schema)
         contract.validate_report(report_at())
+
+    def test_inventory_preserves_all_installed_versions_and_multiarch(self):
+        source = (b"installed\texample\tamd64\t2:1.0-1~vendor2\tproduct\t2:1.0-1\n"
+                  b"installed\texample\ti386\t2:1.0-1~vendor2\tproduct\t2:1.0-1\n")
+        data = source + b"config-files\tremoved\tall\t1.0\tremoved\t1.0\n"
+        packages = fleet_inventory.parse_packages(data)
+        self.assertEqual([(row["package"], row["arch"], row["installed"]) for row in packages], [
+            ("example", "amd64", "2:1.0-1~vendor2"), ("example", "i386", "2:1.0-1~vendor2"),
+        ])
+        self.assertEqual([(row["source_package"], row["source_version"]) for row in packages],
+                         [("product", "2:1.0-1"), ("product", "2:1.0-1")])
+        self.assertRaises(ValueError, fleet_inventory.parse_packages, source + source)
+        self.assertRaises(ValueError, fleet_inventory.parse_packages,
+                          b"installed\texample\tamd64\t1.0 https://token.example.invalid\texample\t1.0\n")
+
+    def test_inventory_limit_rejects_incomplete_count_and_duplicate_package(self):
+        report = report_at()
+        package = {"package": "fixture", "arch": "amd64", "installed": "1.0-1"}
+        report.update(schema_version=3, inventory={
+            "packages": {"status": "ok", "observed_at": TIME, "count": 2, "entries": [package]},
+            "docker": {"status": "not_configured", "installed_components": [], "snapshot": None},
+        })
+        self.assertRaises(ValueError, contract.validate_report, report)
+        report["inventory"]["packages"]["entries"].append(dict(package))
+        self.assertRaises(ValueError, contract.validate_report, report)
+        report["inventory"]["packages"]["entries"][1]["arch"] = "i386"
+        contract.validate_report(report)
 
     def test_canaries_unknown_fields_wrong_types_and_no_implicit_source_paths(self):
         instant = timestamp(TIME)
@@ -148,6 +187,23 @@ class FleetContractTests(unittest.TestCase):
             self.assertEqual(record["status"], "stale")
             self.assertEqual(record["values"]["unproven_installed_count"], 2)
 
+    def test_isolated_apt_view_uses_approved_archives_and_excludes_legacy_view(self):
+        opts = fleet.options_for({**OPTIONS, "debian_archive_view": True})
+        with self.assertRaises(ValueError):
+            fleet.options_for({**opts, "legacy_apt_view": True})
+        source_list = debian_apt.debian_archive_sources(["trixie-security", "trixie", "trixie"])
+        lines = source_list.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(f"signed-by={debian_apt.KEYRING}" in line for line in lines))
+        self.assertIn("https://deb.debian.org/debian trixie ", source_list)
+        self.assertIn("https://security.debian.org/debian-security trixie-security ", source_list)
+        with self.assertRaises(ValueError):
+            debian_apt.debian_archive_sources(["trixie\ndeb https://private.example.invalid"])
+        with patch.object(fleet, "collect", return_value=(report_at()["legacy"], {})) as collect_runner:
+            cfg = {**PROFILE, "apt_codenames": ["trixie", "trixie-security"]}
+            fleet.collect_v2(cfg, opts)
+        collect_runner.assert_called_once_with(cfg, apt_details=True, official_apt_only=True, apt_source_matches=False)
+
     def test_service_reader_only_requests_fixed_scalar_properties(self):
         calls = []
         def fixed(*args):
@@ -172,6 +228,27 @@ class FleetContractTests(unittest.TestCase):
         self.assertEqual(row["status"], "partial")
         self.assertIsNone(row["values"]["rx_bytes_per_second"])
         self.assertEqual(row["values"]["tx_bytes_per_second"], 15)
+
+    def test_system_pressure_preserves_measured_values_and_omits_cpu_full(self):
+        readings = {
+            "/proc/loadavg": "0.00 0.00 0.00 1/2 3\n",
+            "/proc/uptime": "600.00 800.00\n",
+            "/proc/meminfo": "MemTotal: 2048 kB\nMemAvailable: 1000 kB\n",
+            "/proc/vmstat": "oom_kill 0\n",
+            "/proc/pressure/cpu": "some avg10=1.25 avg60=0.00 avg300=0.00 total=42\n"
+                                  "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+            "/proc/pressure/memory": "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+            "/proc/pressure/io": "full avg10=0.10 avg60=0.00 avg300=0.00 total=3\n",
+        }
+        with patch.object(metrics, "read_text", side_effect=lambda path, *_: readings[path]), patch.object(
+            metrics.os, "sysconf", return_value=2,
+        ):
+            row, = metrics.system_metrics(0)
+        self.assertEqual(row["status"], "ok")
+        self.assertIsNone(row["values"]["cpu_full_pressure_bp"])
+        self.assertEqual(row["values"]["cpu_some_pressure_bp"], 125)
+        self.assertEqual(row["values"]["memory_full_pressure_bp"], 0)
+        self.assertEqual(row["values"]["io_full_pressure_bp"], 10)
 
     def test_sample_gaps_are_visible(self):
         values = contract.record("system", "system", "ok", "kernel", at=TIME, values={"cpu_busy_bp": 500})
@@ -473,6 +550,31 @@ class ReceiverTests(unittest.TestCase):
 
 
 class SafeSourceTests(unittest.TestCase):
+    def test_docker_mounts_ask_kernel_only_for_safe_attributes(self):
+        def syscall(number, request, buffer, length, flags):
+            self.assertEqual(number, docker_inventory.STATMOUNT)
+            self.assertEqual(request._obj.parameter, 0x01 | 0x02 | 0x20)
+            record = docker_inventory.MountRecord.from_buffer(buffer)
+            record.size = 517
+            record.mask = request._obj.parameter
+            record.type_offset = 0
+            record.parent_id = 10
+            record.attrs = 0b1111
+            record.propagation = 1 << 20
+            buffer[512:517] = b"ext4\0"
+            return 0
+
+        with patch.object(docker_inventory, "syscall", side_effect=syscall), patch.object(
+            docker_inventory, "mount_ids", return_value=[10, 11],
+        ):
+            status, records = docker_inventory.mount_tree(42, float("inf"))
+        self.assertEqual(status, "ok")
+        self.assertEqual(records[0]["parent_alias"], None)
+        self.assertEqual(records[1], {
+            "alias": "mount-002", "parent_alias": "mount-001", "filesystem": "ext4",
+            "read_only": True, "nosuid": True, "nodev": True, "noexec": True, "propagation": "shared",
+        })
+
     def test_temperature_uses_bounded_live_bytes_and_keeps_file_checks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -578,6 +680,21 @@ class EncryptedTransportTests(unittest.TestCase):
                 self.assertNotIn(b"canary-data", mime)
                 hosts = {"pilot-01": {"sender": config["sender"], "signer": signer}}
                 self.assertEqual(transport.unpack(mime, str(home), config["recipient"], hosts), report)
+                inventory = report_at(now())
+                packages = [{"package": f"example-package-{index:04d}", "arch": "amd64",
+                             "installed": "1:123.456-12~fixture"} for index in range(1500)]
+                inventory.update(schema_version=3, inventory={
+                    "packages": {"status": "ok", "observed_at": now(), "count": len(packages), "entries": packages},
+                    "docker": {"status": "not_configured", "installed_components": [], "snapshot": None},
+                })
+                self.assertGreater(len(encode(inventory)), contract.MAX_REPORT)
+                large_mime = transport.encrypted_message(inventory, config)
+                self.assertIn(b"linux-status-v3.json.pgp", large_mime)
+                self.assertNotIn(b"example-package", large_mime)
+                self.assertEqual(transport.unpack(large_mime, str(home), config["recipient"], hosts), inventory)
+                self.assertRaises(ValueError, transport.unpack,
+                                  large_mime.replace(b"linux-status-v3.json.pgp", b"linux-status-v2.json.pgp"),
+                                  str(home), config["recipient"], hosts)
                 hosts["pilot-01"]["signer"] = recipient
                 self.assertRaises(ValueError, transport.unpack, mime, str(home), config["recipient"], hosts)
                 message = BytesParser(policy=policy.default).parsebytes(mime)
