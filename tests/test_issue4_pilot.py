@@ -171,24 +171,27 @@ class PilotTests(unittest.TestCase):
     def test_policy_requires_matching_refresh_and_public_candidate(self):
         at = now()
         apt = {"index_evidence_status": "ok", "index_updated_at": at}
-        document = {"schema_version": 1, "observed_at": at, "index_updated_at": at, "installed_count": 1,
+        generation = {"device": 1, "inode": 2, "changed_ns": 3, "size": 4}
+        document = {"schema_version": 2, "generation": generation, "observed_at": at, "index_updated_at": at, "installed_count": 1,
                     "evaluated_count": 1, "omitted": 0, "candidates": []}
         packages = combined(at)["inventory"]["packages"]
-        with patch("mocu_sysdata.apt_policy_export.protected_file", side_effect=lambda *args: encode(document)):
+        with patch("mocu_sysdata.apt_policy_export.protected_file", side_effect=lambda *args: encode(document)), patch(
+            "mocu_sysdata.apt_policy_export.dpkg_generation", return_value=generation
+        ):
             spec = {"path": "/approved", "uid": 1001}
-            self.assertEqual(read_policy(spec, apt, packages, [], timestamp(at))["status"], "ok")
+            self.assertEqual(read_policy(spec, apt, packages, [], timestamp(at), collected_generation=generation)["status"], "ok")
             self.assertEqual(read_policy(spec, apt | {"index_updated_at": None}, packages, [],
-                                         timestamp(at))["status"], "not_available")
+                                         timestamp(at), collected_generation=generation)["status"], "not_available")
             document["candidates"] = [{
                 "package": "public-tool", "arch": "amd64", "installed": "1.2-3", "candidate": "1.2-4",
                 "candidate_source": "public-source", "candidate_source_version": "1.2-4",
                 "candidate_security": True, "candidate_suites": ["trixie-security"],
                 "held": True, "priority": 900, "plan": "unknown",
             }]
-            filtered = read_policy(spec, apt, packages, [], timestamp(at))
+            filtered = read_policy(spec, apt, packages, [], timestamp(at), collected_generation=generation)
             self.assertEqual((filtered["status"], filtered["candidates"]), ("partial", []))
             proof = [("public-tool", "amd64", "1.2-4", "public-source", "1.2-4", True, ["trixie-security"])]
-            accepted = read_policy(spec, apt, packages, proof, timestamp(at))
+            accepted = read_policy(spec, apt, packages, proof, timestamp(at), collected_generation=generation)
             self.assertEqual(accepted["status"], "ok")
             self.assertTrue(accepted["candidates"][0]["held"])
 

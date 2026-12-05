@@ -193,12 +193,21 @@ def collect_v2(config, options, sample_state=None, options_identity=None):
     inventory_packages = options.get("installed_packages", False)
     profile = options.get("monitoring")
     monitor_policy = profile is not None and options.get("legacy_apt_view") is True
+    policy_export = (profile or {}).get("apt_policy")
+    collected_generation = None
+    if policy_export is not None:
+        from .apt_policy_export import dpkg_generation
+
+        try:
+            collected_generation = dpkg_generation()
+        except (OSError, ValueError):
+            pass
     apt_config = config if official_only or options.get("legacy_apt_view") is True else {**config, "apt_codenames": []}
     if options.get("split_inventory"):
         apt_config = {**apt_config, "docker": {}}
     legacy, apt = collect(apt_config, apt_details=True, official_apt_only=official_only,
                           apt_source_matches=inventory_packages or options.get("docker_inventory", False),
-                          **({"apt_policy_proofs": True} if (profile or {}).get("apt_policy") is not None else {}),
+                          **({"apt_policy_proofs": True} if policy_export is not None else {}),
                           **({"apt_monitor_policy": True} if monitor_policy else {}),
                           **({"fleet_budget": True} if options.get("split_inventory") else {}))
     instant = timestamp(now())
@@ -238,10 +247,12 @@ def collect_v2(config, options, sample_state=None, options_identity=None):
             apt_policy = apt.get("policy_candidates", {
                 "status": "not_available" if monitor_policy else "not_configured", "omitted": 0, "candidates": [],
             })
-            if profile.get("apt_policy") is not None:
+            if policy_export is not None:
                 from .apt_policy_export import read_policy
-                apt_policy = read_policy(profile["apt_policy"], legacy["apt"], report["inventory"]["packages"],
-                                         apt.get("candidate_proofs", ()), instant)
+
+                apt_policy = read_policy(policy_export, legacy["apt"], report["inventory"]["packages"],
+                                         apt.get("candidate_proofs", ()), instant,
+                                         collected_generation=collected_generation)
             report["monitoring"] = monitor(profile, apt_policy, sample_state, instant, system, interfaces,
                                            options["interfaces"], options_identity)
         if not options.get("split_inventory") and len(encode(report)) > report_limit(3):

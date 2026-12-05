@@ -48,6 +48,13 @@ def indexes_current(report, instant):
     ) and apt_indexes_current(report, instant))
 
 
+def approved_policy_current(apt, instant):
+    observed = apt.get("observed_at")
+    return bool(apt.get("source") == "approved_export" and apt.get("generation_verified") is True and observed and (
+        0 <= (instant - timestamp(observed)).total_seconds() < MAX_EXPORT_AGE
+    ))
+
+
 def coverage(report, profile, instant, fresh):
     from .monitor_assessment import observation_index
 
@@ -113,12 +120,13 @@ def coverage(report, profile, instant, fresh):
 
     monitoring = data.get("monitoring", {})
     system = monitoring.get("system")
-    observation("system", "system", "required", "kernel", ("samples", "window_seconds"), system,
+    observation("system", "system", "required", "kernel",
+                ("samples", "window_seconds", "cpu_samples", "cpu_window_seconds"), system,
                 None if system and system.get("daily_coverage") == "sufficient" else "insufficient_daily_history")
     apt = monitoring.get("apt")
     apt_current = bool(report and indexes_current(report, instant))
     apt_reason = "index_freshness_unverified" if not apt_current else "effective_policy_unavailable" if (
-        not apt or apt.get("source") != "approved_export"
+        not approved_policy_current(apt or {}, instant)
     ) else "policy_incomplete" if apt["status"] != "ok" else None
     observation("apt", "apt", "required", "approved_export", ("evaluated_count", "installed_count"), apt, apt_reason)
 

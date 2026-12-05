@@ -160,26 +160,27 @@ def save_sample(directory, options):
         atomic_write(directory / "samples.json", encode(rows))
 
 
+def daily_window(points, instant):
+    return len(points) >= MIN_DAILY_SAMPLES and (points[-1] - points[0]).total_seconds() >= MIN_DAILY_SPAN and all(
+        timedelta(0) <= end - start <= MAX_GAP
+        for start, end in zip([instant - WINDOW, *points], [*points, instant])
+    )
+
+
 def summarize(directory, instant, system, interfaces):
     try:
         rows = [row for row in read_samples(directory) if instant - WINDOW <= timestamp(row["at"]) <= instant]
     except (OSError, ValueError, RecursionError):
         rows = []
     instants = [timestamp(row["at"]) for row in rows]
-    incomplete = len(rows) < MIN_DAILY_SAMPLES or any(
-        later - earlier > MAX_GAP for earlier, later in zip([instant - WINDOW, *instants], [*instants, instant])
-    )
+    incomplete = not daily_window(instants, instant)
     if system and rows:
         row = system[0]
         cpu_samples = [(observed, old["cpu_bp"]) for observed, old in zip(instants, rows)
                        if old["cpu_bp"] is not None]
         counts = [value for _, value in cpu_samples]
         row["values"]["cpu_samples"] = len(counts)
-        if (len(counts) < MIN_DAILY_SAMPLES or len(counts) != len(rows)
-                or (cpu_samples[-1][0] - cpu_samples[0][0]).total_seconds() < MIN_DAILY_SPAN
-                or any(b[0] - a[0] > MAX_GAP for a, b in zip(cpu_samples, cpu_samples[1:]))) and (
-            "incomplete" not in row["issues"]
-        ):
+        if not daily_window([observed for observed, _ in cpu_samples], instant) and "incomplete" not in row["issues"]:
             row["issues"].append("incomplete")
         if counts:
             row["values"].update(cpu_min_bp=min(counts), cpu_max_bp=max(counts),
@@ -266,12 +267,16 @@ def monitoring_windows(directory, instant, system, interfaces, interface_names):
         series = [(timestamp(row["at"]), row["boot"], row["system_counters"]) for row in rows]
         stats = counter_window([*series, (instant, boot, system[0]["values"])], SYSTEM_COUNTERS)
         span = stats["window_seconds"]
-        daily = stats["samples"] >= MIN_DAILY_SAMPLES and span is not None and span >= MIN_DAILY_SPAN and (
-            clock_jump is False and boot_changed is False and stats["counter_reset"] is False
+        cpu_points = [timestamp(row["at"]) for row in rows
+                      if boot is not None and row["boot"] == boot and row["cpu_bp"] is not None]
+        cpu_span = int((cpu_points[-1] - cpu_points[0]).total_seconds()) if len(cpu_points) >= 2 else None
+        daily = daily_window(cpu_points, instant) and stats["samples"] >= MIN_DAILY_SAMPLES and (
+            span is not None and span >= MIN_DAILY_SPAN and clock_jump is False and boot_changed is False
+            and stats["counter_reset"] is False
         )
         cpu = observation("system", "ok" if span is not None else "partial", (), boot_changed=boot_changed,
                           daily_coverage="sufficient" if daily else "insufficient", expected_samples=LIMIT,
-                          clock_discontinuity=clock_jump, **stats)
+                          cpu_samples=len(cpu_points), cpu_window_seconds=cpu_span, clock_discontinuity=clock_jump, **stats)
     device_ids = interface_indexes(interface_names)
     bonding = bonds(interface_names)
     net = []
