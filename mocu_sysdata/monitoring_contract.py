@@ -40,6 +40,8 @@ INTERFACE = observation(carrier=BOOL, state=enum("up", "down", "unknown", "dorma
                         **{f"{key}_delta": COUNT for key in INTERFACE_COUNTERS})
 SYSTEM = observation(boot_changed=BOOL, window_seconds=COUNT, samples=integer(96), counter_reset=BOOL,
                      **{f"{key}_delta": COUNT for key in SYSTEM_COUNTERS})
+SYSTEM["properties"].update(daily_coverage=enum("sufficient", "insufficient"), expected_samples=integer(96),
+                            clock_discontinuity=nullable(BOOL), cpu_samples=integer(96), cpu_window_seconds=nullable(COUNT))
 APT_POLICY_ROW = obj(
     package=string(PACKAGE, 128), arch=string(ARCH, 24), installed=string(VERSION, 128),
     candidate=nullable(string(VERSION, 128)), candidate_source=nullable(string(PACKAGE, 128)),
@@ -62,3 +64,11 @@ MONITORING = obj(version=enum(1), services=array(UNIT, MAX_CHECKS), timers=array
 MONITORING["properties"]["cron"] = array(CRON_SOURCE, MAX_CHECKS)
 
 MONITORING["properties"]["host_mounts"] = array(MOUNT, MAX_CHECKS)
+
+APT_POLICY = MONITORING["properties"]["apt"]
+APT_POLICY["properties"].update(source=enum("approved_export"), observed_at=STAMP, index_updated_at=STAMP,
+                                evaluated_count=COUNT, installed_count=COUNT, generation_verified=BOOL)
+APT_POLICY_EXPORT = obj(schema_version=enum(2), observed_at=STAMP, index_updated_at=STAMP,
+                        generation=obj(device=COUNT, inode=COUNT, changed_ns=COUNT, size=COUNT),
+                        evaluated_count=COUNT, installed_count=COUNT, omitted=COUNT,
+                        candidates=array(APT_POLICY_ROW, MAX_APT_ROWS))

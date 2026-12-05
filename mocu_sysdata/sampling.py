@@ -11,6 +11,8 @@ from .metrics import number, read_text
 from .monitoring_contract import INTERFACE_COUNTERS, SYSTEM_COUNTERS
 
 LIMIT = 96
+MIN_DAILY_SAMPLES = 90
+MIN_DAILY_SPAN = 23 * 3600
 MAX_BYTES = 192 * 1024
 WINDOW = timedelta(hours=24)
 MAX_GAP = timedelta(minutes=45)
@@ -158,22 +160,27 @@ def save_sample(directory, options):
         atomic_write(directory / "samples.json", encode(rows))
 
 
+def daily_window(points, instant):
+    return len(points) >= MIN_DAILY_SAMPLES and (points[-1] - points[0]).total_seconds() >= MIN_DAILY_SPAN and all(
+        timedelta(0) <= end - start <= MAX_GAP
+        for start, end in zip([instant - WINDOW, *points], [*points, instant])
+    )
+
+
 def summarize(directory, instant, system, interfaces):
     try:
         rows = [row for row in read_samples(directory) if instant - WINDOW <= timestamp(row["at"]) <= instant]
     except (OSError, ValueError, RecursionError):
         rows = []
     instants = [timestamp(row["at"]) for row in rows]
-    incomplete = len(rows) < 2 or any(
-        later - earlier > MAX_GAP for earlier, later in zip([instant - WINDOW, *instants], [*instants, instant])
-    )
+    incomplete = not daily_window(instants, instant)
     if system and rows:
         row = system[0]
         cpu_samples = [(observed, old["cpu_bp"]) for observed, old in zip(instants, rows)
                        if old["cpu_bp"] is not None]
         counts = [value for _, value in cpu_samples]
         row["values"]["cpu_samples"] = len(counts)
-        if len(counts) != len(rows) and "incomplete" not in row["issues"]:
+        if not daily_window([observed for observed, _ in cpu_samples], instant) and "incomplete" not in row["issues"]:
             row["issues"].append("incomplete")
         if counts:
             row["values"].update(cpu_min_bp=min(counts), cpu_max_bp=max(counts),
@@ -222,6 +229,23 @@ def counter_window(rows, keys):
     }
 
 
+def clock_segment(rows, boot, current_uptime, instant):
+    if current_uptime is None or boot is None:
+        return rows, None
+    latest, uptime = instant, current_uptime
+    for index in range(len(rows) - 1, -1, -1):
+        row = rows[index]
+        if row["boot"] != boot:
+            break
+        if row["uptime"] is None:
+            continue
+        observed = timestamp(row["at"])
+        if abs((latest - observed).total_seconds() - (uptime - row["uptime"])) > 120:
+            return rows[index + 1:], True
+        latest, uptime = observed, row["uptime"]
+    return rows, False
+
+
 def monitoring_windows(directory, instant, system, interfaces, interface_names):
     from .monitoring import observation
 
@@ -237,12 +261,22 @@ def monitoring_windows(directory, instant, system, interfaces, interface_names):
         row["boot"] is not None and row["boot"] != boot for row in rows
     )
     instant = timestamp(now())
+    rows, clock_jump = clock_segment(rows, boot, system[0]["values"]["uptime_seconds"] if system else None, instant)
     cpu = None
     if system:
         series = [(timestamp(row["at"]), row["boot"], row["system_counters"]) for row in rows]
         stats = counter_window([*series, (instant, boot, system[0]["values"])], SYSTEM_COUNTERS)
-        cpu = observation("system", "ok" if stats["window_seconds"] is not None else "partial", (),
-                          boot_changed=boot_changed, **stats)
+        span = stats["window_seconds"]
+        cpu_points = [timestamp(row["at"]) for row in rows
+                      if boot is not None and row["boot"] == boot and row["cpu_bp"] is not None]
+        cpu_span = int((cpu_points[-1] - cpu_points[0]).total_seconds()) if len(cpu_points) >= 2 else None
+        daily = daily_window(cpu_points, instant) and stats["samples"] >= MIN_DAILY_SAMPLES and (
+            span is not None and span >= MIN_DAILY_SPAN and clock_jump is False and boot_changed is False
+            and stats["counter_reset"] is False
+        )
+        cpu = observation("system", "ok" if span is not None else "partial", (), boot_changed=boot_changed,
+                          daily_coverage="sufficient" if daily else "insufficient", expected_samples=LIMIT,
+                          cpu_samples=len(cpu_points), cpu_window_seconds=cpu_span, clock_discontinuity=clock_jump, **stats)
     device_ids = interface_indexes(interface_names)
     bonding = bonds(interface_names)
     net = []

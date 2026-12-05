@@ -258,7 +258,8 @@
                 },
                 "discovery": {
                   "enum": [
-                    "systemd_cgroup_v2"
+                    "systemd_cgroup_v2",
+                    "approved_cgroup_v2"
                   ]
                 },
                 "containers": {
@@ -275,6 +276,7 @@
                         "enum": [
                           "populated_cgroup",
                           "empty_cgroup",
+                          "not_visible",
                           "unknown"
                         ]
                       },
@@ -1535,6 +1537,36 @@
               ],
               "minimum": 0,
               "maximum": 9223372036854775807
+            },
+            "daily_coverage": {
+              "enum": [
+                "sufficient",
+                "insufficient"
+              ]
+            },
+            "expected_samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 96
+            },
+            "clock_discontinuity": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "cpu_samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 96
+            },
+            "cpu_window_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9223372036854775807
             }
           },
           "required": [
@@ -1662,6 +1694,36 @@
                 "additionalProperties": false
               },
               "maxItems": 160
+            },
+            "source": {
+              "enum": [
+                "approved_export"
+              ]
+            },
+            "observed_at": {
+              "type": "string",
+              "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+              "maxLength": 20,
+              "format": "date-time"
+            },
+            "index_updated_at": {
+              "type": "string",
+              "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+              "maxLength": 20,
+              "format": "date-time"
+            },
+            "evaluated_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "installed_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "generation_verified": {
+              "type": "boolean"
             }
           },
           "required": [
