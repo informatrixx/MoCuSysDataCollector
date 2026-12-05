@@ -183,7 +183,7 @@ def run_worker(name, options, timeout):
         return decode(result)
 
 
-def collect(config, *, apt_details=False, official_apt_only=False, apt_source_matches=False, apt_monitor_policy=False, fleet_budget=False):
+def collect(config, *, apt_details=False, official_apt_only=False, apt_source_matches=False, apt_monitor_policy=False, apt_policy_proofs=False, fleet_budget=False):
     report = {"schema_version": 1, "report_id": str(uuid.uuid4()), "host_id": config["host_id"],
               "collected_at": now(), "environment": config["environment"], "issues": []}
     report["os"] = read_os()
@@ -195,6 +195,8 @@ def collect(config, *, apt_details=False, official_apt_only=False, apt_source_ma
                 options["official_only"] = True
             if apt_details and apt_source_matches:
                 options["source_matches"] = True
+            if apt_details and apt_policy_proofs:
+                options["policy_proofs"] = True
             if apt_details and apt_monitor_policy:
                 options["monitor_policy"] = True
             apt, kernel, *extra = run_worker("apt", options, 65)

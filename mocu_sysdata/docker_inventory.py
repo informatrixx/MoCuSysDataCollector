@@ -15,9 +15,9 @@ import sys
 import time
 from pathlib import Path
 
-from .contracts import SafeParser, encode, now, protected_file, validate
+from .contracts import ALIAS, SafeParser, decode, encode, matches, now, protected_file, validate
 from .fleet_contract import values_for
-from .fleet_inventory import DOCKER_EXPORT
+from .fleet_inventory import DOCKER_EXPORT, DOCKER_ROLE_EXPORT
 from .fleet_sources import CGROUP, docker_resources
 from .inventory_contract import DOCKER_SCOPE, MAX_CONTAINERS, MAX_DOCKER_EXPORT, MAX_MOUNTS, MOUNT
 from .mail import atomic_write
@@ -146,23 +146,41 @@ def container_mounts(scope, pids, deadline):
     return "not_available", []
 
 
-def snapshot():
-    identifiers = []
+def approved_roles(path):
+    if path is None:
+        return None
+    roles = decode(protected_file(path, 0, 16384))
+    if not isinstance(roles, dict) or not 1 <= len(roles) <= MAX_CONTAINERS or any(
+        not matches(alias, ALIAS) or not matches(identifier, r"[a-f0-9]{64}") for alias, identifier in roles.items()
+    ) or len(set(roles.values())) != len(roles):
+        raise ValueError("docker_roles")
+    return roles
+
+
+def discover():
+    roles = {}
     with os.scandir(CGROUP) as scopes:
         for scope in scopes:
             match = SCOPE.fullmatch(scope.name)
             if match and scope.is_dir(follow_symlinks=False):
-                identifiers.append(match[1])
-                if len(identifiers) > MAX_CONTAINERS:
+                identifier = match[1]
+                alias = "container-" + hashlib.sha256(identifier.encode("ascii")).hexdigest()[:16]
+                roles[alias] = identifier
+                if len(roles) > MAX_CONTAINERS:
                     raise ValueError("container_limit")
+    return roles
+
+
+def snapshot(roles=None):
+    approved = roles is not None
+    identifiers = roles if approved else discover()
     daemon = subprocess.run(
         ["/usr/bin/systemctl", "is-active", "--quiet", "docker.service"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
     )
     containers = []
     deadline = time.monotonic() + 15
-    for identifier in sorted(identifiers):
-        alias = "container-" + hashlib.sha256(identifier.encode("ascii")).hexdigest()[:16]
+    for alias, identifier in sorted(identifiers.items()):
         resources = docker_resources(identifier)
         state, mount_status, mounts = "unknown", "not_available", []
         scope = CGROUP / f"docker-{identifier}.scope"
@@ -171,6 +189,9 @@ def snapshot():
             state = "populated_cgroup" if pids else "empty_cgroup"
             if pids:
                 mount_status, mounts = container_mounts(scope, pids, deadline)
+        except FileNotFoundError:
+            if approved and not resources and not scope.is_dir():
+                state = "not_visible"
         except (OSError, ValueError):
             pass
         resource_status = (
@@ -185,28 +206,31 @@ def snapshot():
     return {
         "snapshot_version": 1, "observed_at": now(),
         "daemon_active": True if daemon.returncode == 0 else False if daemon.returncode == 3 else None,
-        "discovery": "systemd_cgroup_v2", "containers": containers,
+        "discovery": "approved_cgroup_v2" if approved else "systemd_cgroup_v2", "containers": containers,
     }
 
 
 def main():
     parser = SafeParser(prog="mocu-fleet-docker-inventory")
     parser.add_argument("--publish", action="store_true", help="Write the protected runtime export")
+    parser.add_argument("--roles", type=Path)
     args = parser.parse_args()
     try:
         if os.geteuid() != 0:
             raise ValueError("snapshot_role")
-        data = snapshot()
+        roles = approved_roles(args.roles)
+        data = snapshot(roles)
         validate(data, DOCKER_SCOPE)
         raw = encode(data)
         if len(raw) > MAX_DOCKER_EXPORT:
             raise ValueError("docker_snapshot_budget")
         if args.publish:
-            parent = DOCKER_EXPORT.parent
+            target = DOCKER_EXPORT if roles is None else DOCKER_ROLE_EXPORT
+            parent = target.parent
             info = parent.lstat()
             if info.st_uid != 0 or parent.is_symlink() or not parent.is_dir() or info.st_mode & 0o022:
                 raise ValueError("docker_export_path")
-            atomic_write(DOCKER_EXPORT, raw, mode=0o640)
+            atomic_write(target, raw, mode=0o640)
         else:
             sys.stdout.buffer.write(raw + b"\n")
         return 0

@@ -11,6 +11,8 @@ from .metrics import number, read_text
 from .monitoring_contract import INTERFACE_COUNTERS, SYSTEM_COUNTERS
 
 LIMIT = 96
+MIN_DAILY_SAMPLES = 90
+MIN_DAILY_SPAN = 23 * 3600
 MAX_BYTES = 192 * 1024
 WINDOW = timedelta(hours=24)
 MAX_GAP = timedelta(minutes=45)
@@ -164,7 +166,7 @@ def summarize(directory, instant, system, interfaces):
     except (OSError, ValueError, RecursionError):
         rows = []
     instants = [timestamp(row["at"]) for row in rows]
-    incomplete = len(rows) < 2 or any(
+    incomplete = len(rows) < MIN_DAILY_SAMPLES or any(
         later - earlier > MAX_GAP for earlier, later in zip([instant - WINDOW, *instants], [*instants, instant])
     )
     if system and rows:
@@ -173,7 +175,11 @@ def summarize(directory, instant, system, interfaces):
                        if old["cpu_bp"] is not None]
         counts = [value for _, value in cpu_samples]
         row["values"]["cpu_samples"] = len(counts)
-        if len(counts) != len(rows) and "incomplete" not in row["issues"]:
+        if (len(counts) < MIN_DAILY_SAMPLES or len(counts) != len(rows)
+                or (cpu_samples[-1][0] - cpu_samples[0][0]).total_seconds() < MIN_DAILY_SPAN
+                or any(b[0] - a[0] > MAX_GAP for a, b in zip(cpu_samples, cpu_samples[1:]))) and (
+            "incomplete" not in row["issues"]
+        ):
             row["issues"].append("incomplete")
         if counts:
             row["values"].update(cpu_min_bp=min(counts), cpu_max_bp=max(counts),
@@ -222,6 +228,23 @@ def counter_window(rows, keys):
     }
 
 
+def clock_segment(rows, boot, current_uptime, instant):
+    if current_uptime is None or boot is None:
+        return rows, None
+    latest, uptime = instant, current_uptime
+    for index in range(len(rows) - 1, -1, -1):
+        row = rows[index]
+        if row["boot"] != boot:
+            break
+        if row["uptime"] is None:
+            continue
+        observed = timestamp(row["at"])
+        if abs((latest - observed).total_seconds() - (uptime - row["uptime"])) > 120:
+            return rows[index + 1:], True
+        latest, uptime = observed, row["uptime"]
+    return rows, False
+
+
 def monitoring_windows(directory, instant, system, interfaces, interface_names):
     from .monitoring import observation
 
@@ -237,12 +260,18 @@ def monitoring_windows(directory, instant, system, interfaces, interface_names):
         row["boot"] is not None and row["boot"] != boot for row in rows
     )
     instant = timestamp(now())
+    rows, clock_jump = clock_segment(rows, boot, system[0]["values"]["uptime_seconds"] if system else None, instant)
     cpu = None
     if system:
         series = [(timestamp(row["at"]), row["boot"], row["system_counters"]) for row in rows]
         stats = counter_window([*series, (instant, boot, system[0]["values"])], SYSTEM_COUNTERS)
-        cpu = observation("system", "ok" if stats["window_seconds"] is not None else "partial", (),
-                          boot_changed=boot_changed, **stats)
+        span = stats["window_seconds"]
+        daily = stats["samples"] >= MIN_DAILY_SAMPLES and span is not None and span >= MIN_DAILY_SPAN and (
+            clock_jump is False and boot_changed is False and stats["counter_reset"] is False
+        )
+        cpu = observation("system", "ok" if span is not None else "partial", (), boot_changed=boot_changed,
+                          daily_coverage="sufficient" if daily else "insufficient", expected_samples=LIMIT,
+                          clock_discontinuity=clock_jump, **stats)
     device_ids = interface_indexes(interface_names)
     bonding = bonds(interface_names)
     net = []

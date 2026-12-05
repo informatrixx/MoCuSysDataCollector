@@ -8,6 +8,7 @@ from .fleet_contract import MAX_EXPORT_AGE
 from .inventory_contract import COMPONENTS, DOCKER_SCOPE, MAX_DOCKER_EXPORT, MAX_INVENTORY_REPORT, MAX_PACKAGES, PACKAGE_ROW, PUBLIC_POLICY
 
 DOCKER_EXPORT = Path("/run/mocu-fleet-docker/docker-inventory.json")
+DOCKER_ROLE_EXPORT = DOCKER_EXPORT.with_name("docker-role-inventory.json")
 QUERY_FORMAT = (
     "${db:Status-Status}\t${Package}\t${Architecture}\t${Version}\t${source:Package}\t${source:Version}\n"
 )
@@ -60,10 +61,14 @@ def read_packages(*, include_selection=False):
                 process.kill()
 
 
-def docker_snapshot(instant):
+def docker_snapshot(instant, roles=None):
     try:
-        snapshot = decode(protected_file(DOCKER_EXPORT, 0, MAX_DOCKER_EXPORT))
+        path = DOCKER_EXPORT if roles is None else DOCKER_ROLE_EXPORT
+        snapshot = decode(protected_file(path, 0, MAX_DOCKER_EXPORT))
         validate(snapshot, DOCKER_SCOPE)
+        if roles is not None and (snapshot["discovery"] != "approved_cgroup_v2"
+                                  or {row["alias"] for row in snapshot["containers"]} - set(roles)):
+            return "error", None
         age = (instant - timestamp(snapshot["observed_at"])).total_seconds()
         if age < -300:
             return "error", None
@@ -87,7 +92,7 @@ def approved_packages(rows, archive_sources, vendor_sources):
     return approved
 
 
-def collect_inventory(packages_requested, docker_requested, archive_sources=(), nodesource=False):
+def collect_inventory(packages_requested, docker_requested, archive_sources=(), nodesource=False, docker_roles=None):
     observed_at = now()
     rows, approved = None, []
     if packages_requested or docker_requested:
@@ -104,7 +109,7 @@ def collect_inventory(packages_requested, docker_requested, archive_sources=(), 
                 pass
         approved = approved_packages(rows, archive_sources, vendor)
     components = [row for row in approved if row["package"] in COMPONENTS] if docker_requested else []
-    status, snapshot = docker_snapshot(timestamp(observed_at)) if docker_requested else ("not_configured", None)
+    status, snapshot = docker_snapshot(timestamp(observed_at), docker_roles) if docker_requested else ("not_configured", None)
     if not packages_requested:
         packages = {"status": "not_configured", "observed_at": None, "count": 0, "entries": []}
     else:

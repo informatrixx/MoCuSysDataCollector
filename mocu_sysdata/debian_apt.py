@@ -269,7 +269,7 @@ def projected_dpkg_status(directory):
         raise ValueError("dpkg_status_changed")
 
 
-def read_apt(allowed, *, details=False, official_only=False, source_matches=False, monitor_policy=False):
+def read_apt(allowed, *, details=False, official_only=False, source_matches=False, monitor_policy=False, policy_proofs=False):
     evidence = {"indexes": [], "unproven_installed_count": None}
     if not allowed:
         result = {"status": "not_configured", "archive_codenames": [], "packages": [], "truncated": False}, {
@@ -291,7 +291,7 @@ def read_apt(allowed, *, details=False, official_only=False, source_matches=Fals
             }.items():
                 apt_pkg.config.set(key, value)
             return read_apt_snapshot(apt_pkg, allowed, evidence, details=details, official_only=True,
-                                     source_matches=source_matches,
+                                     source_matches=source_matches, policy_proofs=policy_proofs,
                                      projected=installed)
     return read_apt_snapshot(apt_pkg, allowed, evidence, details=details, official_only=False,
                              source_matches=source_matches, monitor_policy=monitor_policy)
@@ -308,7 +308,7 @@ def source_tuple(records, package, version, verified):
     return next(iter(metadata)) if len(metadata) == 1 else (None, None)
 
 
-def verified_source_reader(apt_pkg, cache, verified, output, projected=None):
+def verified_source_reader(apt_pkg, cache, verified, output, candidate_proofs=None, projected=None):
     records = apt_pkg.PackageRecords(cache)
 
     def collect(name, installed):
@@ -319,6 +319,20 @@ def verified_source_reader(apt_pkg, cache, verified, output, projected=None):
             suites = sorted({verified[file.id][0] for file, _ in installed.file_list if file.id in verified})
             if output is not None:
                 output.append([name, installed.arch, installed.ver_str, source, version, suites])
+            if candidate_proofs is not None:
+                for candidate in installed.parent_pkg.version_list:
+                    if len(candidate_proofs) >= 4096:
+                        break
+                    if candidate.arch != installed.arch or not matches(candidate.ver_str, VERSION) or (
+                        apt_pkg.version_compare(candidate.ver_str, installed.ver_str) <= 0
+                    ):
+                        continue
+                    source_name, source_version = source_tuple(records, name, candidate, verified)
+                    public = [verified[file.id] for file, _ in candidate.file_list if file.id in verified]
+                    if public and source_name is not None:
+                        candidate_proofs.append([name, candidate.arch, candidate.ver_str, source_name, source_version,
+                                                 any(security for _, security in public),
+                                                 sorted({suite for suite, _ in public})])
             return True
         return False
 
@@ -377,7 +391,7 @@ def candidate_monitor(apt_pkg, cache, depcache, verified, evidence):
     return collect
 
 
-def read_apt_snapshot(apt_pkg, allowed, evidence, *, details, official_only, source_matches, monitor_policy=False, projected=None):
+def read_apt_snapshot(apt_pkg, allowed, evidence, *, details, official_only, source_matches, monitor_policy=False, policy_proofs=False, projected=None):
     apt_pkg.init_config()
     apt_pkg.config.set("Dir::Cache::pkgcache", "")
     apt_pkg.config.set("Dir::Cache::srcpkgcache", "")
@@ -407,7 +421,7 @@ def read_apt_snapshot(apt_pkg, allowed, evidence, *, details, official_only, sou
     if source_matches or official_only:
         sources = verified_source_reader(
             apt_pkg, cache, verified, evidence.setdefault("archive_sources", []) if source_matches else None,
-            projected,
+            evidence.setdefault("candidate_proofs", []) if policy_proofs else None, projected,
         )
     monitor = candidate_monitor(apt_pkg, cache, depcache, verified, evidence.setdefault("policy_candidates", {})) if (
         monitor_policy and depcache is not None

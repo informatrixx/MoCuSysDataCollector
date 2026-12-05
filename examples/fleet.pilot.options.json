@@ -1,0 +1,40 @@
+{
+  "sample_seconds": 2,
+  "system": true,
+  "debian_archive_view": true,
+  "installed_packages": true,
+  "split_inventory": true,
+  "docker_inventory": true,
+  "nodesource_inventory": false,
+  "interfaces": { "uplink": "eth0" },
+  "services": {},
+  "exports": {
+    "backups": {
+      "main": { "uid": 1001, "expected": { "outcome": "success" } }
+    },
+    "docker_containers": {
+      "worker": { "uid": 1001, "expected": { "runtime": "running", "health": "healthy" } }
+    },
+    "network_checks": {
+      "resolver": { "uid": 1001, "expected": { "dns_ok": true } }
+    },
+    "storage_categories": {
+      "logs": { "uid": 1002, "expected": { "allocated_bytes": 0 } }
+    }
+  },
+  "monitoring": {
+    "host_mount_export": { "path": "/run/mocu-fleet-mounts/mounts.json", "uid": 1003 },
+    "apt_policy": { "path": "/run/mocu-apt-evidence/policy.json", "uid": 0 },
+    "cron": {},
+    "docker_roles": ["worker"],
+    "services": {
+      "docker": { "unit": "docker.service", "socket": null }
+    },
+    "timers": {
+      "nightly": { "unit": "example-nightly.timer", "job": "example-nightly.service", "success": null }
+    },
+    "mounts": {
+      "system": { "path": "/", "filesystem": null }
+    }
+  }
+}
