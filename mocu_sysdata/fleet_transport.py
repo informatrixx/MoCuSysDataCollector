@@ -18,9 +18,12 @@ from .contracts import ALIAS, EMAIL, SafeParser, decode, encode, fields, matches
 from .fleet_contract import FINGERPRINT, report_limit, validate_report
 from .inventory_contract import MAX_INVENTORY_REPORT
 from .mail import atomic_write, state_directory, SUBJECT, UUID_PATTERN
+from .report_delivery import MAX_OPERATIONS_REPORT, kind, read_bundle
 
 MAX_MIME = 128 * 1024
 MAX_INVENTORY_MIME = 3 * 1024 * 1024
+MAX_OPERATIONS_MIME = 384 * 1024
+MAX_OUTBOX = MAX_INVENTORY_REPORT + MAX_OPERATIONS_REPORT + 128
 MAX_QUEUE_BYTES = 13 * 1024 * 1024
 ATTACHMENT = "linux-status-v2.json.pgp"
 INVENTORY_ATTACHMENT = "linux-status-v3.json.pgp"
@@ -73,7 +76,7 @@ def gpg(home, arguments, payload, limit):
 def encrypt(report, config):
     validate_report(report)
     payload = encode(report)
-    limit = report_limit(report["schema_version"])
+    limit = report_limit(report["schema_version"], kind(report))
     if len(payload) > limit:
         raise ValueError("report_budget")
     data, _ = gpg(config["gpg_home"], [
@@ -98,7 +101,10 @@ def encrypted_message(report, config):
     filename = INVENTORY_ATTACHMENT if version == 3 else ATTACHMENT
     message.add_attachment(data, maintype="application", subtype="octet-stream", filename=filename)
     raw = message.as_bytes()
-    if len(raw) > (MAX_INVENTORY_MIME if version == 3 else MAX_MIME):
+    mime_limit = MAX_OPERATIONS_MIME if kind(report) == "operations" else (
+        MAX_INVENTORY_MIME if version == 3 else MAX_MIME
+    )
+    if len(raw) > mime_limit:
         raise ValueError("mime_budget")
     return raw
 
@@ -123,7 +129,7 @@ def unpack(raw, home, recipient, hosts):
             raise ValueError("message_budget")
         encrypted = part.get_payload(decode=True)
         if part.get_content_type() != "application/octet-stream" or (
-            not isinstance(encrypted, bytes) or len(encrypted) > limit + CIPHER_OVERHEAD or part.defects
+            not isinstance(encrypted, bytes) or not 0 < len(encrypted) <= limit + CIPHER_OVERHEAD or part.defects
         ):
             raise ValueError("message_attachment")
     except (TypeError, AttributeError) as error:
@@ -136,7 +142,11 @@ def unpack(raw, home, recipient, hosts):
     }:
         raise ValueError("invalid_signature")
     report = decode(plaintext)
-    validate_report(report)
+    validate_report(report, len(plaintext))
+    if kind(report) == "operations" and (
+        len(raw) > MAX_OPERATIONS_MIME or len(encrypted) > MAX_OPERATIONS_REPORT + CIPHER_OVERHEAD
+    ):
+        raise ValueError("operations_mime_budget")
     if report["schema_version"] != version:
         raise ValueError("attachment_version_mismatch")
     host = hosts.get(report["host_id"])
@@ -149,8 +159,13 @@ def unpack(raw, home, recipient, hosts):
 
 
 def config_for(config):
+    if not isinstance(config, dict):
+        raise ValueError("transport_config")
+    config = {"require_split": False, **config}
     fields(config, ("host_id", "sender", "recipient", "signer", "encryption_key", "gpg_home", "smtp_file",
-                    "collector_uid"))
+                    "collector_uid", "require_split"))
+    if type(config["require_split"]) is not bool:
+        raise ValueError("transport_split_policy")
     if not matches(config["host_id"], ALIAS):
         raise ValueError("host_id")
     for key in ("sender", "recipient"):
@@ -182,15 +197,18 @@ def submit(message, config):
 
 
 def read_queue(directory, route, instant):
-    empty_state = {"route": route, "last": None, "pending": []}
+    empty_state = {"route": route, "last": None, "snapshot": None, "pending": []}
     try:
         state = decode(protected_file((directory / "queue.json").absolute(), os.geteuid(), MAX_QUEUE_BYTES))
     except FileNotFoundError:
         return empty_state
-    fields(state, ("route", "last", "pending"))
+    if not isinstance(state, dict):
+        raise ValueError("queue_shape")
+    state = {"snapshot": None, **state}
+    fields(state, ("route", "last", "snapshot", "pending"))
     if state["route"] != route:
         return empty_state
-    if state["last"] is not None and not matches(state["last"], UUID_PATTERN):
+    if any(value is not None and not matches(value, UUID_PATTERN) for value in (state["last"], state["snapshot"])):
         raise ValueError("queue_id")
     entries = state["pending"]
     if not isinstance(entries, list) or len(entries) > 3:
@@ -215,24 +233,46 @@ def send_pending(config, directory, report=None, submit_mail=submit):
     with os.fdopen(os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb+") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         instant = timestamp(now())
-        route = hashlib.sha256(encode([config[key] for key in (
-            "host_id", "sender", "recipient", "signer", "encryption_key",
-        )])).hexdigest()
+        route_binding = [config[key] for key in ("host_id", "sender", "recipient", "signer", "encryption_key")]
+        if config.get("require_split"):
+            route_binding.append("public-split-v1")
+        route = hashlib.sha256(encode(route_binding)).hexdigest()
         state = read_queue(directory, route, instant)
         pending = state["pending"]
-        if report is not None and report["report_id"] != state["last"] and (
-            timedelta(0) <= instant - timestamp(report["collected_at"]) < timedelta(hours=72)
-        ):
-            raw = encrypted_message(report, config)
-            if len(pending) == 3:
-                pending.pop(0)
-                print("encrypted_queue_overflow", file=sys.stderr)
-            pending.append({"id": report["report_id"], "at": report["collected_at"], "tries": 0,
-                            "mime": base64.b64encode(raw).decode("ascii")})
-            state["last"] = report["report_id"]
-        path = directory / "queue.json"
-        atomic_write(path, encode(state))
+        documents = []
+        if report is not None:
+            if "operations" in report:
+                operations, snapshot = read_bundle(report)
+                if snapshot is not None:
+                    documents.append(("snapshot", snapshot))
+                documents.append(("last", operations))
+            elif config.get("require_split"):
+                raise ValueError("transport_split_required")
+            else:
+                documents.append(("last", report))
         accepted = True
+        for marker, document in documents:
+            if document["report_id"] == state[marker]:
+                continue
+            age = instant - timestamp(document["collected_at"])
+            if not timedelta(0) <= age < timedelta(hours=72):
+                if marker == "snapshot":
+                    print("inventory_snapshot_requires_refresh", file=sys.stderr)
+                    accepted = False
+                continue
+            if len(pending) == 3:
+                print("encrypted_queue_full", file=sys.stderr)
+                accepted = False
+                break
+            raw = encrypted_message(document, config)
+            pending.append({"id": document["report_id"], "at": document["collected_at"], "tries": 0,
+                            "mime": base64.b64encode(raw).decode("ascii")})
+            state[marker] = document["report_id"]
+        path = directory / "queue.json"
+        payload = encode(state)
+        if len(payload) > MAX_QUEUE_BYTES:
+            raise ValueError("queue_budget")
+        atomic_write(path, payload)
         for row in list(pending):
             row["tries"] += 1
             atomic_write(path, encode(state))
@@ -258,13 +298,21 @@ def main():
     try:
         config = config_for(private_config(args.config))
         try:
-            raw = protected_file(args.report.absolute(), config["collector_uid"], MAX_INVENTORY_REPORT)
+            raw = protected_file(args.report.absolute(), config["collector_uid"], MAX_OUTBOX)
             report = decode(raw)
-            validate_report(report)
+            if isinstance(report, dict) and "operations" in report:
+                read_bundle(report)
+            else:
+                validate_report(report, len(raw))
         except FileNotFoundError:
             report = None
         return 0 if send_pending(config, args.state, report) else 1
-    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+    except ValueError as error:
+        code = str(error)
+        print(code if code in ("report_budget", "mime_budget", "queue_budget", "file_size")
+              else "fleet_transport_failed", file=sys.stderr)
+        return 1
+    except (OSError, TypeError, RecursionError, subprocess.SubprocessError):
         print("fleet_transport_failed", file=sys.stderr)
         return 1
 
