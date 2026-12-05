@@ -42,18 +42,29 @@ def read_os():
     return report
 
 
-def mount_entries(paths):
+def mount_entries(paths, table="/proc/self/mountinfo", *, flags=False):
     allowed = set(paths)
     found = {}
-    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
-        for line in mounts:
+    with open(table, encoding="utf-8", errors="surrogateescape") as mounts:
+        remaining = 2 * 1024 * 1024
+        while line := mounts.readline(min(remaining, 65536)):
+            remaining -= len(line)
+            if remaining <= 0 or not line.endswith("\n"):
+                raise ValueError("mount_table_limit")
             mount, separator, filesystem = line.partition(" - ")
             parts = mount.split()
-            if not separator or len(parts) < 5:
+            if not separator or len(parts) < 6:
                 continue
             path = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), parts[4])
             if path in allowed:
-                found.setdefault(path, []).append((parts[0], parts[2], filesystem.split(maxsplit=1)[0]))
+                filesystem_parts = filesystem.split(maxsplit=2)
+                if len(filesystem_parts) != 3:
+                    raise ValueError("mount_table_entry")
+                entry = (parts[0], parts[2], filesystem_parts[0])
+                if flags:
+                    read_only = "ro" in parts[5].split(",") or "ro" in filesystem_parts[2].strip().split(",")
+                    entry = (*entry, read_only)
+                found.setdefault(path, []).append(entry)
     return found
 
 

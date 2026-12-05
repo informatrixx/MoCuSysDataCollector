@@ -222,7 +222,8 @@ def report_schema(version):
     return {
         **SCHEMA, "title": "MoCuSysDataCollector status and inventory report v3",
         "properties": {**SCHEMA["properties"], "schema_version": enum(3), "inventory": INVENTORY,
-                       "monitoring": MONITORING},
+                       "monitoring": MONITORING,
+                       "disk_measurement_scope": enum("collector_namespace", "unknown")},
         "required": [*SCHEMA["required"], "inventory"],
     }
 
@@ -250,10 +251,18 @@ def validate_report(report):
             monitoring = report["monitoring"]
             collected = timestamp(report["collected_at"])
             observed = [monitoring["system"]] if monitoring["system"] is not None else []
-            for name in ("services", "timers", "mounts", "interfaces"):
-                if len({row["alias"] for row in monitoring[name]}) != len(monitoring[name]):
+            for name in ("services", "timers", "mounts", "host_mounts", "interfaces"):
+                if len({row["alias"] for row in monitoring.get(name, [])}) != len(monitoring.get(name, [])):
                     raise ValueError("monitoring_duplicate")
-                observed.extend(monitoring[name])
+                if name == "host_mounts":
+                    for row in monitoring.get(name, []):
+                        if row.get("measurement_scope") != "host":
+                            raise ValueError("mount_scope")
+                        taken = timestamp(row["observed_at"])
+                        if not collected - timedelta(minutes=30) <= taken <= collected + timedelta(minutes=5):
+                            raise ValueError("host_mount_timestamp")
+                else:
+                    observed.extend(monitoring.get(name, []))
             for row in observed:
                 taken = timestamp(row["observed_at"])
                 if abs(taken - collected) > timedelta(minutes=5) or any(

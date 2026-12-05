@@ -83,6 +83,7 @@ def mount_entry(namespace, mount_id):
     value = filesystem.decode("ascii")
     return info.parent_id, {
         "filesystem": value if value in SAFE_FILESYSTEMS else "other",
+        "measurement_scope": "container_namespace",
         "read_only": bool((info.attrs | info.superblock_flags) & 1), "nosuid": bool(info.attrs & 2),
         "nodev": bool(info.attrs & 4), "noexec": bool(info.attrs & 8),
         "propagation": PROPAGATION.get(info.propagation, "unknown"),

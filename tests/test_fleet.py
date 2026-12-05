@@ -572,6 +572,7 @@ class SafeSourceTests(unittest.TestCase):
         self.assertEqual(records[0]["parent_alias"], None)
         self.assertEqual(records[1], {
             "alias": "mount-002", "parent_alias": "mount-001", "filesystem": "ext4",
+            "measurement_scope": "container_namespace",
             "read_only": True, "nosuid": True, "nodev": True, "noexec": True, "propagation": "shared",
         })
 
