@@ -1,5 +1,6 @@
 """Run two installed split-v3 timer/SMTP cycles on the local Debian test host."""
 import os
+import pwd
 import shutil
 import socket
 import subprocess
@@ -21,6 +22,8 @@ UNIT_DIR = Path("/run/systemd/system")
 SENDER = "collector@example.invalid"
 RECIPIENT = "receiver@example.invalid"
 CANARY = "fixture-secret-smtp-canary"
+COLLECTOR = pwd.getpwnam("nobody")
+TRANSPORT = pwd.getpwnam("daemon")
 
 
 def call(*args, data=None, timeout=30):
@@ -51,13 +54,14 @@ def exercise(root):
     collect = prefix + "-collect"
     transport = prefix + "-transport"
     units = []
+    assert COLLECTOR.pw_uid != TRANSPORT.pw_uid
     gpg_home = root / "signer"
-    gpg_home.mkdir(mode=0o700)
-    os.chown(gpg_home, 65534, 65534)
-    for name in ("spool", "state", "mount-export"):
-        path = root / name
-        path.mkdir(mode=0o750 if name == "mount-export" else 0o700)
-        os.chown(path, 65534, 65534)
+    for path, owner, mode in (
+        (gpg_home, TRANSPORT, 0o700), (root / "queue-state", TRANSPORT, 0o700), (root / "feedback", TRANSPORT, 0o755),
+        (root / "spool", COLLECTOR, 0o750), (root / "state", COLLECTOR, 0o700), (root / "mount-export", COLLECTOR, 0o750),
+    ):
+        path.mkdir(mode=mode)
+        os.chown(path, owner.pw_uid, owner.pw_gid)
     outbox = root / "spool/outbox.json"
     readonly = root / "readonly"
     readonly.mkdir()
@@ -65,7 +69,7 @@ def exercise(root):
     smtp = None
 
     def gpg(*args, data=None):
-        return call("/usr/sbin/runuser", "-u", "nobody", "--", "/usr/bin/gpg", "--no-options", "--homedir",
+        return call("/usr/sbin/runuser", "-u", TRANSPORT.pw_name, "--", "/usr/bin/gpg", "--no-options", "--homedir",
                     str(gpg_home), "--batch", "--pinentry-mode", "loopback", "--passphrase", "", *args, data=data)
 
     def fingerprint(name):
@@ -75,11 +79,12 @@ def exercise(root):
     def bix(*args, data=None):
         return call(PYTHON, "-B", "-m", "mocu_sysdata.bix_receiver", "--keys", str(root / "bix-keys"), *args, data=data)
 
-    def install(name, template, command=None, writable=None, delay=None):
+    def install(name, template, command=None, writable=None, delay=None, probe=None):
         if template:
             source = (PROJECT / "systemd" / template).read_text()
-            source = source.replace("User=mocu-sysdata", "User=nobody").replace("User=mocu-transport", "User=nobody")
-            source = source.replace("Group=mocu-fleet-report", "Group=nogroup").replace("Group=mocu-transport", "Group=nogroup")
+            source = source.replace("User=mocu-sysdata", f"User={COLLECTOR.pw_name}")
+            source = source.replace("User=mocu-transport", f"User={TRANSPORT.pw_name}")
+            source = source.replace("Group=mocu-fleet-report", "Group=nogroup").replace("Group=mocu-transport", "Group=daemon")
             source = source.replace("SupplementaryGroups=mocu-fleet-report", "SupplementaryGroups=nogroup")
             source = source.replace("WorkingDirectory=/opt/mocu-sysdata-collector", f"WorkingDirectory={PROJECT}")
             output = []
@@ -90,6 +95,8 @@ def exercise(root):
                     line = "ExecStart=" + command
                 output.append(line)
             output.append(f"ReadWritePaths={writable}")
+            if probe is not None:
+                output.append(f"ExecStartPre={probe}")
             text = "\n".join(output) + "\n"
         else:
             text = f"[Timer]\nOnActiveSec={delay}s\nOnUnitInactiveSec=12s\nAccuracySec=100ms\n"
@@ -135,9 +142,9 @@ def exercise(root):
                    "monitoring": {"services": {}, "timers": {}, "mounts": {
                        "system": {"path": "/", "filesystem": None},
                        "readonly": {"path": str(readonly), "filesystem": "tmpfs"},
-                   }, "host_mount_export": {"path": str(root / "mount-export/host.json"), "uid": 65534}}}
+                   }, "host_mount_export": {"path": str(root / "mount-export/host.json"), "uid": COLLECTOR.pw_uid}}}
         atomic_write(root / "options.json", encode(options), mode=0o644)
-        call("/usr/sbin/runuser", "-u", "nobody", "--", PYTHON, "-B", "-m", "mocu_sysdata.mount_observer",
+        call("/usr/sbin/runuser", "-u", COLLECTOR.pw_name, "--", PYTHON, "-B", "-m", "mocu_sysdata.mount_observer",
              "--options", str(root / "options.json"))
         for path, data in (
             (root / "smtp.conf", (f"account collector\nhost 127.0.0.1\nport {smtp_port}\nfrom {SENDER}\n"
@@ -145,22 +152,42 @@ def exercise(root):
                                   f"tls_trust_file {cert}\n").encode()),
             (root / "transport.json", encode({"host_id": "pilot-01", "sender": SENDER, "recipient": RECIPIENT,
                 "signer": signing_key, "encryption_key": encryption_key, "gpg_home": str(gpg_home),
-                "smtp_file": str(root / "smtp.conf"), "collector_uid": 65534, "require_split": True})),
+                "smtp_file": str(root / "smtp.conf"), "collector_uid": COLLECTOR.pw_uid, "require_split": True})),
         ):
             atomic_write(path, data, mode=0o600)
-            os.chown(path, 65534, 65534)
+            os.chown(path, TRANSPORT.pw_uid, TRANSPORT.pw_gid)
         receiver = {"recipient": RECIPIENT, "gpg_home": str(root / "bix-keys"), "retention_days": 14,
                     "notify_sandbox": True,
                     "hosts": {"pilot-01": {"sender": SENDER, "signer": signing_key, "require_split": True,
                         "environment": "sandbox", "expected_interval_seconds": 86400, "backup_max_age_seconds": 86400,
                         "monitoring": {"pilot_profile": "debian-docker-v1", "mounts": {"system": {}, "readonly": {}}}}}}
         atomic_write(root / "receiver.json", encode(receiver))
+        role_probe = root / "role-probe.py"
+        atomic_write(role_probe, b"""import os
+import sys
+for path in sys.argv[1:]:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except PermissionError:
+        continue
+    os.close(descriptor)
+    raise SystemExit("fixture_collector_can_open_transport_file")
+print("fixture_transport_files_denied")
+""", mode=0o644)
+        private_keys = sorted((gpg_home / "private-keys-v1.d").glob("*.key"))
+        assert private_keys
+        probe_inputs = [root / "smtp.conf", root / "transport.json", *private_keys]
+        assert all(path.is_file() for path in probe_inputs)
+        probe = " ".join((PYTHON, str(role_probe), *(str(path) for path in probe_inputs)))
+        feedback = root / "feedback/inventory-refresh.json"
         install(collect + ".service", "mocu-fleet-collect.service",
                 f"{PYTHON} -B -m mocu_sysdata.fleet collect --config {root}/base.json --options {root}/options.json "
-                f"--state {root}/state --output {outbox}", str(root / "spool"))
+                f"--state {root}/state --output {outbox} --inventory-refresh {feedback} "
+                f"--transport-user {TRANSPORT.pw_name}", str(root / "spool"), probe=probe)
         install(transport + ".service", "mocu-fleet-transport.service",
                 f"{PYTHON} -B -m mocu_sysdata.fleet_transport --config {root}/transport.json "
-                f"--state {root}/state/queue --report {outbox} --send", f"{root}/state {gpg_home}")
+                f"--state {root}/queue-state/queue --report {outbox} --inventory-refresh {feedback} --send",
+                f"{root}/queue-state {gpg_home} {feedback.parent}")
         install(collect + ".timer", None, delay=1)
         install(transport + ".timer", None, delay=7)
         call("/usr/bin/systemctl", "daemon-reload")
@@ -194,8 +221,10 @@ def exercise(root):
             assert bix(*ingest, data=cipher) == b"report_received\n"
             assert bix(*ingest, data=cipher) == b"report_duplicate\n"
         with database(state) as db:
-            counts["operations"], = db.execute("SELECT COUNT(*) FROM reports").fetchone()
-            counts["inventory"], = db.execute("SELECT COUNT(*) FROM inventory_snapshots").fetchone()
+            for table, kind in (("reports", "operations"), ("inventory_snapshots", "inventory")):
+                retained = db.execute(f"SELECT json FROM {table}").fetchall()
+                counts[kind] = len(retained)
+                assert all(CANARY.encode() not in payload and str(root).encode() not in payload for (payload,) in retained)
             settings = config_for(receiver)["hosts"]["pilot-01"]
             reports = timeline(db, "pilot-01", timestamp(now()), settings, 3)
         assert counts == {"operations": 2, "inventory": 1}, counts
@@ -208,7 +237,14 @@ def exercise(root):
         host = {row["alias"]: row for row in scopes["host_mounts"]}
         assert local["system"]["read_only"] is True and host["system"]["read_only"] is False
         assert host["readonly"]["read_only"] is True and host["readonly"]["measurement_scope"] == "host"
+        logs = call("/usr/bin/journalctl", "--unit", collect + ".service", "--unit", transport + ".service",
+                    "--output=cat", "--no-pager")
+        assert logs.count(b"fixture_transport_files_denied") >= 2
+        assert CANARY.encode() not in logs and b"PRIVATE KEY BLOCK" not in logs
+        assert CANARY.encode() not in outbox.read_bytes()
+        assert CANARY.encode() not in (root / "queue-state/queue/queue.json").read_bytes()
         print("installed timer cycles=2 authenticated SMTP deliveries=3 Bix validated=3 duplicates rejected=3")
+        print("separate service accounts verified; credential reads denied and canary absent in history and diagnostics")
         print("mount cases verified: host RW / collector RO; dedicated host RO")
     finally:
         if units:
@@ -219,7 +255,7 @@ def exercise(root):
         if smtp is not None:
             smtp.terminate()
             smtp.wait(timeout=10)
-        subprocess.run(["/usr/sbin/runuser", "-u", "nobody", "--", "/usr/bin/gpgconf", "--homedir",
+        subprocess.run(["/usr/sbin/runuser", "-u", TRANSPORT.pw_name, "--", "/usr/bin/gpgconf", "--homedir",
                         str(gpg_home), "--kill", "all"], capture_output=True, timeout=10)
         if mounted:
             call("/usr/bin/umount", str(readonly))
