@@ -273,6 +273,8 @@ def main():
             action.add_argument("--config", type=Path, required=True)
             action.add_argument("--output", type=Path)
             action.add_argument("--force-inventory", action="store_true")
+            action.add_argument("--inventory-refresh", type=Path)
+            action.add_argument("--transport-user", default="mocu-transport")
         action.add_argument("--state", type=Path, required=name == "sample")
     action = actions.add_parser("publish", allow_abbrev=False)
     action.add_argument("module", choices=tuple(name for name in METRICS if name not in NATIVE))
@@ -298,7 +300,7 @@ def main():
             if args.force_inventory and not options["split_inventory"]:
                 raise ValueError("force_inventory_requires_split")
             if options["split_inventory"]:
-                from .report_delivery import MAX_OPERATIONS_REPORT, bundle_for, read_bundle
+                from .report_delivery import MAX_OPERATIONS_REPORT, bundle_for, read_bundle, refresh_requested
                 if args.output is None:
                     raise ValueError("split_inventory_requires_outbox")
                 previous = None
@@ -310,7 +312,8 @@ def main():
                 else:
                     if "operations" in outbox:
                         _, previous = read_bundle(outbox)
-                report = bundle_for(report, previous, force=args.force_inventory)
+                force = args.force_inventory or refresh_requested(args.inventory_refresh, args.transport_user, previous)
+                report = bundle_for(report, previous, force=force)
             payload = encode(report)
             if args.output is None:
                 sys.stdout.buffer.write(payload + b"\n")

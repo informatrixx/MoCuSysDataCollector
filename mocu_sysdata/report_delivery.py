@@ -1,9 +1,10 @@
 """Daily observations and periodic complete, privacy-filtered package snapshots."""
 from copy import deepcopy
 from datetime import timedelta
+import pwd
 import uuid
 
-from .contracts import timestamp, validate
+from .contracts import decode, fields, matches, protected_file, timestamp, validate
 from .fleet_contract import STAMP, enum, nullable, obj, string
 from .mail import UUID_PATTERN
 
@@ -67,6 +68,19 @@ def inventory_document(report):
     result["legacy"]["issues"] = []
     result["delivery"] = {"kind": "inventory", "inventory_id": result["report_id"], "inventory_at": result["collected_at"]}
     return result
+
+
+def refresh_requested(path, user, snapshot):
+    if path is None or snapshot is None:
+        return False
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+        feedback = decode(protected_file(path.absolute(), uid, 256))
+        fields(feedback, ("snapshot_id",))
+        identifier = feedback["snapshot_id"]
+        return matches(identifier, UUID_PATTERN) and identifier == snapshot["report_id"]
+    except (OSError, ValueError, KeyError, RecursionError):
+        return False
 
 
 def bundle_for(report, previous=None, *, force=False):
