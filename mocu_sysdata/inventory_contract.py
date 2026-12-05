@@ -19,9 +19,13 @@ PACKAGE_ROW["properties"].update(
     source_version=string(VERSION, 128),
     archive_source_match=BOOL,
     archive_suites=array(ALIAS_RULE, 16),
+    public_origin=enum("debian", "nodesource"),
 )
-PACKAGES = obj(status=enum("ok", "not_configured"), observed_at=nullable(STAMP),
+PACKAGES = obj(status=enum("ok", "partial", "not_available", "not_configured"), observed_at=nullable(STAMP),
                count=integer(MAX_PACKAGES), entries=array(PACKAGE_ROW, MAX_PACKAGES))
+PUBLIC_POLICY = "public-archives-v1"
+PACKAGES["properties"]["coverage"] = obj(policy=enum(PUBLIC_POLICY), installed=nullable(integer(MAX_PACKAGES)),
+                                         suppressed=nullable(integer(MAX_PACKAGES)))
 MOUNT = obj(
     alias=ALIAS_RULE,
     parent_alias=nullable(ALIAS_RULE),
