@@ -1,0 +1,29 @@
+{
+  "recipient": "receiver@example.invalid",
+  "gpg_home": "/var/lib/mocu-fleet-receiver-sandbox/gnupg",
+  "retention_days": 30,
+  "hosts": {
+    "pilot-01": {
+      "sender": "collector@example.invalid",
+      "signer": "1234567890123456789012345678901234567890",
+      "environment": "sandbox",
+      "require_split": true,
+      "expected_interval_seconds": 129600,
+      "backup_max_age_seconds": 129600,
+      "monitoring": {
+        "pilot_profile": "debian-docker-v1",
+        "roles": ["debian-docker"],
+        "network_checks": ["resolver"],
+        "services": { "docker": { "mode": "required" } },
+        "timers": { "nightly": { "interval_seconds": 86400 } },
+        "mounts": { "system": {} },
+        "interfaces": { "uplink": { "carrier": true, "network_check": "resolver" } },
+        "coverage_aliases": {
+          "backups": ["main"],
+          "docker_containers": ["worker"],
+          "storage_categories": ["logs"]
+        }
+      }
+    }
+  }
+}

@@ -50,9 +50,11 @@ class FleetContractTests(unittest.TestCase):
     def test_examples_and_versioned_schema_match_runtime(self):
         for name, validator in (("fleet.options.json", fleet.options_for),
                                 ("fleet.monitoring.options.json", fleet.options_for),
+                                ("fleet.pilot.options.json", fleet.options_for),
                                 ("fleet.transport.json", transport.config_for),
                                 ("fleet.receiver.json", receiver.config_for),
-                                ("fleet.monitoring.receiver.json", receiver.config_for)):
+                                ("fleet.monitoring.receiver.json", receiver.config_for),
+                                ("fleet.pilot.receiver.json", receiver.config_for)):
             validator(decode((SOURCE_DIR / "examples" / name).read_bytes()))
         self.assertEqual(contract.SCHEMA, decode((SOURCE_DIR / "docs/report-v2.schema.json").read_bytes()))
         inventory_schema = decode((SOURCE_DIR / "docs/report-v3.schema.json").read_bytes())

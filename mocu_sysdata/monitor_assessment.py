@@ -38,7 +38,14 @@ ACTION = {
     "interface_state": ("Der Linkzustand weicht von der Rolle ab.", "Interface, Linkpartner und gegebenenfalls den Bond prüfen."),
     "network_check": ("Eine freigegebene Netzprüfung ist fehlgeschlagen.", "Die fehlgeschlagene DNS-, Routen- oder Zielprüfung prüfen."),
     "oom_delta": ("Seit der letzten Vergleichsmessung gab es OOM-Ereignisse.", "Speicherbedarf und Limits der betroffenen Dienste prüfen."),
-    "kernel_restart": ("Der vorgesehene installierte Kernel läuft noch nicht.", "Kernelvariante und Neustart im Wartungsfenster prüfen."),
+    "kernel_restart": ("Eine neuere Version für die laufende Kernelvariante ist installiert.",
+                       "Installierte Kernelversion und Ziel für den nächsten geplanten Start prüfen."),
+    "docker_stopped": ("Die Laufzeitquelle meldet einen gestoppten Container.", "Den freigegebenen Dienstalias und dessen Startzustand prüfen."),
+    "docker_unhealthy": ("Der konfigurierte Healthcheck meldet einen Fehler.", "Den Betriebszustand des Dienstes prüfen."),
+    "docker_oom": ("Die Laufzeitquelle meldet einen Speicherabbruch.", "Gemessenen Speicherbedarf und konfigurierte Limits prüfen."),
+    "backup_rpo": ("Der letzte bestätigte Backup-Erfolg liegt außerhalb des festgelegten Ziels.", "Den freigegebenen Backupjob prüfen."),
+    "docker_restarts": ("Der Neustartzähler der Instanz ist gestiegen.", "Die freigegebene Laufzeitquelle zur Neustartursache prüfen."),
+    "backup_outcome": ("Die Backup-Quelle meldet einen fehlgeschlagenen Lauf oder Integritätstest.", "Backupjob und Integrität prüfen."),
     "reboot_signal": ("Ein Neustartsignal liegt vor.", "Den Anlass prüfen und ein Wartungsfenster festlegen."),
     "service_restart_signal": ("Ein Dienstneustartsignal liegt vor.", "Den freigegebenen Dienstneustart prüfen."),
     "apt_refresh": ("Die lokale Security-Kandidatenlage ist unklar.", "Letzten erfolgreichen APT-Refresh und Security-Index prüfen."),
@@ -53,11 +60,15 @@ def bounded(value, minimum, maximum):
 def host_policy(value):
     defaults = {"roles": [], "timezone": "UTC", "reporting": "continuous", "expected_from": None, "offline": [],
                 "maintenance": [], "services": {}, "timers": {}, "mounts": {}, "interfaces": {}, "kernel_package": None,
-                "network_checks": []}
+                "network_checks": [], "pilot_profile": None, "coverage_aliases": {}}
     if not isinstance(value, dict):
         raise ValueError("monitoring_policy")
     profile = defaults | value
     fields(profile, defaults)
+    from .pilot_profile import PROFILE, profile_aliases
+    if profile["pilot_profile"] not in (None, PROFILE):
+        raise ValueError("pilot_profile")
+    profile_aliases(profile["coverage_aliases"])
     if not isinstance(profile["roles"], list) or len(profile["roles"]) > 8 or any(
         not matches(role, ALIAS) for role in profile["roles"]
     ) or profile["reporting"] not in ("continuous", "on_demand"):
@@ -307,7 +318,16 @@ def apt_indexes_current(report, instant):
 
 def package_candidates(report, fixes, instant):
     monitor = report.get("monitoring", {}).get("apt", {})
-    fresh = apt_indexes_current(report, instant)
+    if report.get("delivery", {}).get("kind") == "operations":
+        from .pilot_profile import indexes_current
+        at = monitor.get("observed_at")
+        fresh = monitor.get("source") == "approved_export" and at and (
+            0 <= (instant - timestamp(at)).total_seconds() < MAX_EXPORT_AGE
+            and indexes_current(report, instant)
+        )
+        fresh = bool(fresh)
+    else:
+        fresh = apt_indexes_current(report, instant)
     suites = debian_tracker.release_suites(debian_tracker.release_of(report))
     observed = {(row["package"] + ":" + row["arch"]): row for row in monitor.get("candidates", [])}
     installed = {(row["package"] + ":" + row["arch"]): row for row in debian_tracker.inventory_rows(report)}
@@ -316,7 +336,9 @@ def package_candidates(report, fixes, instant):
         for binary in group["packages"]:
             local = observed.get(binary)
             state = "candidate_unknown"
-            if local and local["installed"] == installed[binary]["installed"]:
+            if local and local["installed"] == installed[binary]["installed"] and (
+                report.get("delivery", {}).get("kind") != "operations" or fresh
+            ):
                 if local["held"]:
                     state = "held"
                 elif fresh and local["candidate"] is not None and local["candidate_source"] == group["source_package"] and (
@@ -570,6 +592,64 @@ def monitor(db, config, instant, tracker):
                         not latest_good or elapsed(row["observed_at"], instant, MAX_EXPORT_AGE)
                     )
                     status["cron"].append({**row, "status": "stale" if stale else row["status"]})
+        if profile["pilot_profile"]:
+            from .pilot_profile import coverage, docker_state, indexes_current, storage_history
+            status["coverage"] = coverage(report, profile, instant, latest_good)
+            if latest_good:
+                apt_policy = report.get("monitoring", {}).get("apt", {})
+                policy_observed = apt_policy.get("observed_at")
+                current_indexes = indexes_current(report, instant)
+                usable = apt_policy.get("source") == "approved_export" and policy_observed and current_indexes and (
+                    0 <= (instant - timestamp(policy_observed)).total_seconds() < MAX_EXPORT_AGE
+                )
+                candidate_count = len(apt_policy.get("candidates", ()))
+                state = "unknown" if not usable else "partial" if apt_policy["status"] != "ok" else (
+                    "observed_candidates" if candidate_count else "none_in_evaluated_scope"
+                )
+                status["apt_policy"] = {"status": state, "candidate_count": candidate_count if usable else None,
+                                        "index_current": current_indexes, "observed_at": policy_observed}
+                status["docker_roles"] = [docker_state(report, alias, instant)
+                                         for alias in profile["coverage_aliases"].get("docker_containers", [])]
+                status["storage_categories"] = storage_history(
+                    reports, profile["coverage_aliases"].get("storage_categories", []), instant
+                )
+                for docker in status["docker_roles"]:
+                    at = docker["runtime_observed_at"]
+                    if at is None:
+                        continue
+                    runtime = docker["runtime"]
+                    stopped = True if runtime in ("dead", "stopped") else False if runtime == "running" else None
+                    add("docker", docker["alias"], "docker_stopped", stopped, {"runtime": runtime}, at)
+                    health = docker["health"]
+                    add("docker", docker["alias"], "docker_unhealthy",
+                        True if health == "unhealthy" else False if health == "healthy" else None, {"health": health}, at)
+                    add("docker", docker["alias"], "docker_oom", docker["oom_killed"],
+                        {"oom_killed": docker["oom_killed"], "exit_status": docker["exit_status"]}, at)
+                    if reports[1:] and docker["started_at"] and docker["restart_count"] is not None:
+                        prior = docker_state(reports[1], docker["alias"], timestamp(reports[1]["collected_at"]))
+                        previous_count = prior["restart_count"]
+                        if (prior["started_at"] == docker["started_at"] and previous_count is not None
+                                and docker["restart_count"] >= previous_count and prior["runtime_observed_at"] < at):
+                            delta = docker["restart_count"] - previous_count
+                            add("docker", docker["alias"], "docker_restarts", delta > 0, {"restart_delta": delta}, at)
+                for backup in report["modules"]["backups"]["records"]:
+                    if backup["alias"] not in profile["coverage_aliases"].get("backups", []) or (
+                        backup["status"] not in ("ok", "partial") or not backup["observed_at"]
+                        or not 0 <= (instant - timestamp(backup["observed_at"])).total_seconds() < MAX_EXPORT_AGE
+                    ):
+                        continue
+                    values = backup["values"]
+                    limit_seconds = settings["backup_max_age_seconds"]
+                    success = values["last_success_at"]
+                    evidence = {"last_success_at": success, "max_age_seconds": limit_seconds}
+                    if success is not None and timestamp(success) <= instant:
+                        add("backups", backup["alias"], "backup_rpo", elapsed(success, instant, limit_seconds),
+                            evidence, backup["observed_at"])
+                    outcome, integrity = values["outcome"], values["integrity"]
+                    failure = True if "failure" in (outcome, integrity) else False if outcome == integrity == "success" else None
+                    add("backups", backup["alias"], "backup_outcome", failure,
+                        {"outcome": outcome, "integrity": integrity,
+                         "last_restore_success_at": values["last_restore_success_at"]}, backup["observed_at"])
         if latest_good:
             native_checks(add, report, reports[1:], profile, instant, maintenance)
             ancillary_checks(add, report, profile, instant)
@@ -578,7 +658,9 @@ def monitor(db, config, instant, tracker):
                 current = apt_indexes_current(report, instant)
                 add("apt", "indexes", "apt_refresh", not current,
                     {"last_successful_refresh": apt["index_updated_at"], "indexes_current": current}, collected)
-            if debian_tracker.inventory_rows(report):
+            if debian_tracker.inventory_rows(report) or (
+                report.get("inventory", {}).get("packages", {}).get("coverage") is not None
+            ):
                 tracker_needed = True
                 try:
                     summary, fixes = packages_for(add, report, tracker, instant)
@@ -586,6 +668,7 @@ def monitor(db, config, instant, tracker):
                     version_gap |= tracker is not None and summary["status"] == "not_available"
                     status["package_security"] = {
                         "status": summary["status"], "coverage": summary["coverage"],
+                        "package_count": summary["package_count"],
                         "tracker_published_at": summary["tracker_published_at"], "version_backend": summary["version_backend"],
                         "grouped_fixes": fixes[:128], "groups_omitted": max(0, len(fixes) - 128),
                     }

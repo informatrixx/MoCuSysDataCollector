@@ -37,7 +37,7 @@ MOUNT = obj(
 )
 MOUNT["properties"]["measurement_scope"] = enum("container_namespace")
 CONTAINER = obj(
-    alias=ALIAS_RULE, state=enum("populated_cgroup", "empty_cgroup", "unknown"),
+    alias=ALIAS_RULE, state=enum("populated_cgroup", "empty_cgroup", "not_visible", "unknown"),
     resource_status=enum("ok", "partial", "not_available"),
     resources=VALUE_SCHEMAS["docker_containers"],
     mount_status=enum("ok", "not_available", "unsupported", "changed", "limit"),
@@ -47,7 +47,7 @@ DOCKER_SCOPE = obj(
     snapshot_version=enum(1),
     observed_at=STAMP,
     daemon_active=nullable(BOOL),
-    discovery=enum("systemd_cgroup_v2"),
+    discovery=enum("systemd_cgroup_v2", "approved_cgroup_v2"),
     containers=array(CONTAINER, MAX_CONTAINERS),
 )
 DOCKER = obj(

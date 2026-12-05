@@ -26,7 +26,7 @@ def main():
                 if isinstance(options, dict):
                     data = read_apt(options["codenames"], details=True, official_only=options.get("official_only", False),
                                     source_matches=options.get("source_matches", False),
-                                    monitor_policy=options.get("monitor_policy", False))
+                                    monitor_policy=options.get("monitor_policy", False), policy_proofs=options.get("policy_proofs", False))
                 else:
                     data = read_apt(options)
             elif source == "disk":

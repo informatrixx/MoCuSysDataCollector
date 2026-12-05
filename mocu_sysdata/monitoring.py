@@ -21,8 +21,15 @@ UTC = timezone.utc
 def profile_for(profile):
     if not isinstance(profile, dict):
         raise ValueError("monitoring_type")
-    profile = {"cron": {}, "host_mount_export": None, **profile}
-    fields(profile, ("services", "timers", "mounts", "cron", "host_mount_export"))
+    profile = {"cron": {}, "host_mount_export": None, "docker_roles": [], "apt_policy": None, **profile}
+    fields(profile, ("services", "timers", "mounts", "cron", "host_mount_export", "docker_roles", "apt_policy"))
+    roles = profile["docker_roles"]
+    if not isinstance(roles, list) or len(roles) > MAX_CHECKS or not all(matches(alias, ALIAS) for alias in roles) or (
+        len(roles) != len(set(roles))
+    ):
+        raise ValueError("docker_roles")
+    if profile["apt_policy"] is not None:
+        export_spec(profile["apt_policy"])
     mount_export = profile["host_mount_export"]
     if mount_export is not None:
         export_spec(mount_export)

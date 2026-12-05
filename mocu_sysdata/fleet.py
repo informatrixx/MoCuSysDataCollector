@@ -198,6 +198,7 @@ def collect_v2(config, options, sample_state=None, options_identity=None):
         apt_config = {**apt_config, "docker": {}}
     legacy, apt = collect(apt_config, apt_details=True, official_apt_only=official_only,
                           apt_source_matches=inventory_packages or options.get("docker_inventory", False),
+                          **({"apt_policy_proofs": True} if (profile or {}).get("apt_policy") is not None else {}),
                           **({"apt_monitor_policy": True} if monitor_policy else {}),
                           **({"fleet_budget": True} if options.get("split_inventory") else {}))
     instant = timestamp(now())
@@ -228,15 +229,19 @@ def collect_v2(config, options, sample_state=None, options_identity=None):
         trim(report)
     if inventory_packages or options.get("docker_inventory") or profile is not None:
         from .fleet_inventory import collect_inventory
-        inventory_docker = options.get("docker_inventory", False) and not options.get("split_inventory")
-        report["inventory"] = collect_inventory(inventory_packages, inventory_docker,
-                                                 apt.get("archive_sources", ()), options.get("nodesource_inventory", False))
+        report["inventory"] = collect_inventory(inventory_packages, options.get("docker_inventory", False),
+                                                 apt.get("archive_sources", ()), options.get("nodesource_inventory", False),
+                                                 (profile or {}).get("docker_roles", []) if options.get("split_inventory") else None)
         report.update(schema_version=3, disk_measurement_scope="collector_namespace")
         if profile is not None:
             from .monitoring import collect as monitor
             apt_policy = apt.get("policy_candidates", {
                 "status": "not_available" if monitor_policy else "not_configured", "omitted": 0, "candidates": [],
             })
+            if profile.get("apt_policy") is not None:
+                from .apt_policy_export import read_policy
+                apt_policy = read_policy(profile["apt_policy"], legacy["apt"], report["inventory"]["packages"],
+                                         apt.get("candidate_proofs", ()), instant)
             report["monitoring"] = monitor(profile, apt_policy, sample_state, instant, system, interfaces,
                                            options["interfaces"], options_identity)
         if not options.get("split_inventory") and len(encode(report)) > report_limit(3):
