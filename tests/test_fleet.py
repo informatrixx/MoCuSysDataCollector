@@ -683,12 +683,12 @@ class EncryptedTransportTests(unittest.TestCase):
                 self.assertEqual(transport.unpack(mime, str(home), config["recipient"], hosts), report)
                 inventory = report_at(now())
                 packages = [{"package": f"example-package-{index:04d}", "arch": "amd64",
-                             "installed": "1:123.456-12~fixture"} for index in range(1500)]
+                             "installed": "1:123.456-12~fixture"} for index in range(6000)]
                 inventory.update(schema_version=3, inventory={
                     "packages": {"status": "ok", "observed_at": now(), "count": len(packages), "entries": packages},
                     "docker": {"status": "not_configured", "installed_components": [], "snapshot": None},
                 })
-                self.assertGreater(len(encode(inventory)), contract.MAX_REPORT)
+                self.assertGreaterEqual(len(encode(inventory)), 468011)
                 large_mime = transport.encrypted_message(inventory, config)
                 self.assertIn(b"linux-status-v3.json.pgp", large_mime)
                 self.assertNotIn(b"example-package", large_mime)

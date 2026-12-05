@@ -495,7 +495,7 @@ def reconcile(db, active, candidates, environment, instant, notify):
 
 
 def monitor(db, config, instant, tracker):
-    from .fleet_receiver import bind_environment, expire
+    from .fleet_receiver import bind_environment, expire, timeline
 
     db.execute("BEGIN IMMEDIATE")
     environment = bind_environment(db, config)
@@ -534,9 +534,7 @@ def monitor(db, config, instant, tracker):
         if settings.get("monitoring") is None:
             continue
         profile = settings["monitoring"]
-        reports = [decode(data) for (data,) in db.execute(
-            "SELECT json FROM reports WHERE host=? AND at<=? ORDER BY at DESC,report_id DESC LIMIT 3", (host, iso(instant))
-        )]
+        reports = timeline(db, host, instant, settings, 3)
         report = reports[0] if reports else None
         collected = report["collected_at"] if report else None
         delivered = db.execute("SELECT at FROM host_delivery WHERE host=?", (host,)).fetchone()
@@ -562,6 +560,9 @@ def monitor(db, config, instant, tracker):
                   "offline": offline, "maintenance": maintenance, "modules": {}, "checks": {}}
         if report:
             status["modules"], status["checks"] = module_status(report, profile, instant, latest_good)
+            if "inventory_reference_status" in report:
+                status["inventory_reference_status"] = report["inventory_reference_status"]
+                status["package_security"] = {"status": "not_available"}
             if "cron" in report.get("monitoring", {}):
                 status["cron"] = []
                 for row in report["monitoring"]["cron"]:

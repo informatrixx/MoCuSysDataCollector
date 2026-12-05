@@ -14,6 +14,7 @@ from .debian_apt import archive_freshness
 from .debian_versions import backend as version_backend, compare as version_compare
 from .fleet_contract import MAX_EXPORT_AGE, missing_expected_fields, validate_report
 from .fleet_transport import MAX_INVENTORY_MIME, fingerprint, private_config, unpack
+from .report_delivery import SNAPSHOT_AGE, kind
 from .mail import state_directory
 
 MAX_HOSTS = 128
@@ -51,9 +52,11 @@ def config_for(config):
     for alias, host in hosts.items():
         if not isinstance(host, dict):
             raise ValueError("host_config")
-        host = {"limits": {}, "monitoring": None, **host}
+        host = {"limits": {}, "monitoring": None, "require_split": False, **host}
         fields(host, ("sender", "signer", "environment", "expected_interval_seconds", "backup_max_age_seconds", "limits",
-                      "monitoring"))
+                      "monitoring", "require_split"))
+        if type(host["require_split"]) is not bool:
+            raise ValueError("receiver_split_policy")
         if not matches(alias, ALIAS) or not matches(host["sender"], EMAIL) or not fingerprint(host["signer"]) or (
             host["signer"] in signers or host["environment"] not in ("sandbox", "production")
         ):
@@ -115,6 +118,11 @@ def database(directory):
             PRIMARY KEY (host, report_id)
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS report_timeline ON reports(host, at DESC)")
+        db.execute("""CREATE TABLE IF NOT EXISTS inventory_snapshots (
+            host TEXT NOT NULL, report_id TEXT NOT NULL, at TEXT NOT NULL, json BLOB NOT NULL,
+            PRIMARY KEY (host, report_id)
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS snapshot_timeline ON inventory_snapshots(host, at DESC)")
         db.execute("CREATE TABLE IF NOT EXISTS receiver_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS host_delivery (host TEXT PRIMARY KEY, at TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, details BLOB NOT NULL)")
@@ -131,6 +139,7 @@ def cutoff(instant, duration):
 
 def expire(db, instant, days):
     db.execute("DELETE FROM reports WHERE at < ?", (cutoff(instant, timedelta(days=days)),))
+    db.execute("DELETE FROM inventory_snapshots WHERE at < ?", (cutoff(instant, min(timedelta(days=days), SNAPSHOT_AGE)),))
 
 
 def store(db, report, config, instant):
@@ -141,6 +150,10 @@ def store(db, report, config, instant):
         instant - min(REPLAY_AGE, timedelta(days=config["retention_days"])) <= observed <= instant + FUTURE
     ):
         raise ValueError("report_stale_future_or_unknown")
+    if host.get("require_split") and kind(report) == "combined":
+        raise ValueError("receiver_split_required")
+    inventory = kind(report) == "inventory"
+    table = "inventory_snapshots" if inventory else "reports"
     with db:
         db.execute("BEGIN IMMEDIATE")
         bind_environment(db, config)
@@ -153,17 +166,29 @@ def store(db, report, config, instant):
             count, = db.execute("SELECT COUNT(*) FROM report_replay WHERE host=?", (report["host_id"],)).fetchone()
             if count > MAX_REPLAY_IDS_PER_HOST:
                 raise ValueError("replay_storage_limit")
-            cursor = db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?, ?)", (*identity, encode(report)))
+            cursor = db.execute(f"INSERT OR IGNORE INTO {table} VALUES (?, ?, ?, ?)", (*identity, encode(report)))
             inserted = cursor.rowcount == 1
-        db.execute("""INSERT INTO host_delivery VALUES (?,?) ON CONFLICT(host) DO UPDATE SET at=MAX(at,excluded.at)""",
-                   (report["host_id"], instant.strftime("%Y-%m-%dT%H:%M:%SZ")))
-        db.execute("""DELETE FROM reports WHERE host = ? AND report_id IN (
-            SELECT report_id FROM (
-                SELECT report_id, ROW_NUMBER() OVER timeline AS position, SUM(length(json)) OVER timeline AS bytes
-                FROM reports WHERE host = ? WINDOW timeline AS (ORDER BY at DESC, report_id DESC)
-            ) WHERE position > ? OR bytes > ?
-        )""", (report["host_id"], report["host_id"], MAX_REPORTS_PER_HOST, MAX_REPORT_BYTES_PER_HOST))
+        if not inventory and (inserted or kind(report) == "combined"):
+            db.execute("""INSERT INTO host_delivery VALUES (?,?) ON CONFLICT(host) DO UPDATE SET at=MAX(at,excluded.at)""",
+                       (report["host_id"], instant.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        split = kind(report) != "combined" or db.execute(
+            "SELECT 1 FROM inventory_snapshots WHERE host=? LIMIT 1", (report["host_id"],)
+        ).fetchone() is not None
+        retain_host(db, "reports", report["host_id"], split)
+        if inventory:
+            retain_host(db, "inventory_snapshots", report["host_id"], True)
     return inserted
+
+
+def retain_host(db, table, host, split):
+    budget = MAX_REPORT_BYTES_PER_HOST // 2 if split else MAX_REPORT_BYTES_PER_HOST
+    rows = MAX_REPORTS_PER_HOST // 2 if split else MAX_REPORTS_PER_HOST
+    db.execute(f"""DELETE FROM {table} WHERE host = ? AND report_id IN (
+        SELECT report_id FROM (
+            SELECT report_id, ROW_NUMBER() OVER timeline AS position, SUM(length(json)) OVER timeline AS bytes
+            FROM {table} WHERE host = ? WINDOW timeline AS (ORDER BY at DESC, report_id DESC)
+        ) WHERE position > ? OR bytes > ?
+    )""", (host, host, rows, budget))
 
 
 ACTIONS = {
@@ -267,6 +292,9 @@ def findings(report, earlier, host, policy, instant, advisories=None):
                 add_row("unknown", {"status": "stale", "source": row["source"]}, uncertain=True)
             previous, interval = prior(module, row)
             if module == "disk":
+                if kind(report) == "operations":
+                    # The pilot uses its independently scoped host mount records.
+                    continue
                 total, available = values["total_bytes"], values["available_bytes"]
                 if total and available is not None:
                     if (total - available) * 10000 >= total * limits["disk_used_bp"]:
@@ -451,10 +479,7 @@ def assess(db, config, instant, *, tracker=None):
         except (OSError, ValueError, RecursionError):
             print("advisory_source_unavailable", file=sys.stderr)
     for host, profile in sorted(config["hosts"].items()):
-        past = [decode(row[0]) for row in db.execute(
-            "SELECT json FROM reports WHERE host=? AND at<=? ORDER BY at DESC, report_id DESC LIMIT 16",
-            (host, instant.strftime("%Y-%m-%dT%H:%M:%SZ")),
-        )]
+        past = timeline(db, host, instant, profile, 16)
         if past:
             results.extend(findings(past[0], past[1:], host, profile, instant, advisories))
             package_assessments.append({
@@ -479,12 +504,40 @@ def assess(db, config, instant, *, tracker=None):
             "findings": results[:MAX_FINDINGS], "omitted": max(0, len(results) - MAX_FINDINGS)}
 
 
-def latest_report(db, host, instant):
-    latest = db.execute(
-        "SELECT json FROM reports WHERE host=? AND at<=? ORDER BY at DESC, report_id DESC LIMIT 1",
-        (host, instant.strftime("%Y-%m-%dT%H:%M:%SZ")),
-    ).fetchone()
-    return decode(latest[0]) if latest is not None else {}
+def timeline(db, host, instant, settings=None, limit=1):
+    return [resolve_snapshot(db, decode(raw), instant) for (raw,) in db.execute(
+        """SELECT json FROM reports WHERE host=? AND at<=?
+        AND (? = 0 OR json_extract(CAST(json AS TEXT),'$.delivery.kind') = 'operations')
+        ORDER BY at DESC, report_id DESC LIMIT ?""",
+        (host, instant.strftime("%Y-%m-%dT%H:%M:%SZ"), bool(settings and settings.get("require_split")), limit),
+    )]
+
+
+def resolve_snapshot(db, report, instant):
+    if kind(report) != "operations":
+        return report
+    reference = report["delivery"]
+    identifier, at = reference["inventory_id"], reference["inventory_at"]
+    status = "not_available" if identifier is None else "stale" if (
+        instant - timestamp(at) >= SNAPSHOT_AGE
+    ) else "missing"
+    if status == "missing":
+        found = db.execute("SELECT json FROM inventory_snapshots WHERE host=? AND report_id=? AND at=?",
+                           (report["host_id"], identifier, at)).fetchone()
+        if found is not None:
+            snapshot = decode(found[0])
+            if snapshot["environment"] == report["environment"] and snapshot["legacy"]["os"] == report["legacy"]["os"]:
+                report["inventory"]["packages"] = snapshot["inventory"]["packages"]
+                status = "available"
+            else:
+                status = "mismatch"
+    report["inventory_reference_status"] = status
+    return report
+
+
+def latest_report(db, host, instant, settings=None):
+    rows = timeline(db, host, instant, settings)
+    return rows[0] if rows else {}
 
 
 def available_tracker(directory, instant):
@@ -535,7 +588,7 @@ def main():
             with database(args.state) as db:
                 bind_environment(db, config)
                 scope = debian_tracker.scope_for(
-                    report for host in config["hosts"] if (report := latest_report(db, host, instant))
+                    report for host in config["hosts"] if (report := latest_report(db, host, instant, config["hosts"][host]))
                     and instant - timestamp(report["collected_at"]) <= timedelta(
                         seconds=config["hosts"][host]["expected_interval_seconds"]
                     )
@@ -558,12 +611,14 @@ def main():
             with database(args.state) as db:
                 bind_environment(db, config)
                 expire(db, instant, config["retention_days"])
-                report = latest_report(db, args.host, instant)
+                report = latest_report(db, args.host, instant, config["hosts"][args.host])
             if "inventory" not in report:
                 raise ValueError("inventory_unavailable")
             output = {key: report[key] for key in ("host_id", "report_id", "collected_at")}
             if args.action == "inventory":
                 output["inventory"] = report["inventory"]
+                if "inventory_reference_status" in report:
+                    output["inventory_reference_status"] = report["inventory_reference_status"]
             else:
                 tracker = available_tracker(args.state, instant)
                 output["analysis"] = debian_tracker.evaluate(report, tracker, offset=args.offset or 0)
