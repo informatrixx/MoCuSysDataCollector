@@ -1,0 +1,26 @@
+[Unit]
+Description=Read safe Docker cgroup and mount attributes
+
+[Service]
+Type=oneshot
+User=root
+Group=mocu-fleet-report
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.docker_inventory --publish
+RuntimeDirectory=mocu-fleet-docker
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=25
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/run/docker.sock -/var/lib/docker -/var/lib/containerd -/etc/apt

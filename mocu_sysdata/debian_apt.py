@@ -2,11 +2,12 @@
 import hashlib
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 from datetime import timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from .contracts import ARCH, PACKAGE, VERSION, matches, timestamp
+from .contracts import ALIAS, ARCH, PACKAGE, VERSION, matches, timestamp
 
 KEYRING = "/usr/share/keyrings/debian-archive-keyring.gpg"
 APT_HELPER = "/usr/lib/apt/apt-helper"
@@ -15,6 +16,8 @@ MAX_RELEASE_BYTES = 1024 * 1024
 KERNEL_PACKAGE = r"linux-image-[0-9][a-z0-9.+~\-]{0,83}"
 INDEX_MAX_AGE = timedelta(hours=48)
 CLOCK_TOLERANCE = timedelta(minutes=5)
+DEBIAN_ARCHIVE = "https://deb.debian.org/debian"
+SECURITY_ARCHIVES = ("https://deb.debian.org/debian-security", "https://security.debian.org/debian-security")
 
 
 def archive_freshness(values, index_updated, instant):
@@ -135,7 +138,8 @@ def release_time(value):
     return None
 
 
-def package_rows(packages, candidate_for, verified, hold_state, running_release, newer=None, coverage=None):
+def package_rows(packages, candidate_for, verified, hold_state, running_release, newer=None, coverage=None,
+                 archive_sources=None, monitor_candidate=None):
     reports, kernels = [], []
     apt_truncated = kernel_truncated = False
     running = None
@@ -155,6 +159,8 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release,
         name, arch = package.name, package.architecture
         if not matches(name, PACKAGE) or not matches(arch, ARCH):
             continue
+        if visible_installed and archive_sources is not None:
+            archive_sources(name, installed)
 
         if visible_installed and matches(name, KERNEL_PACKAGE):
             kernels.append({"package": name, "version": visible_installed, "arch": arch})
@@ -181,6 +187,8 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release,
                     apt_truncated = True
 
         if security or (visible_candidate is not None and newer(visible_candidate, installed.ver_str)):
+            if monitor_candidate is not None:
+                monitor_candidate(package, installed, candidate if visible_candidate is not None else None)
             apt_truncated |= len(security) > 12
             reports.append({
                 "package": name, "arch": arch, "installed": visible_installed,
@@ -195,7 +203,17 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release,
     return reports[:160], kernels[:32], running, apt_truncated, kernel_truncated
 
 
-def read_apt(allowed, *, details=False):
+def debian_archive_sources(allowed):
+    lines = []
+    for codename in sorted(set(allowed)):
+        if not matches(codename, ALIAS):
+            raise ValueError("archive_codename")
+        for uri in SECURITY_ARCHIVES if codename.endswith("-security") else (DEBIAN_ARCHIVE,):
+            lines.append(f"deb [signed-by={KEYRING}] {uri} {codename} main contrib non-free non-free-firmware\n")
+    return "".join(lines)
+
+
+def read_apt(allowed, *, details=False, official_only=False, source_matches=False, monitor_policy=False):
     evidence = {"indexes": [], "unproven_installed_count": None}
     if not allowed:
         result = {"status": "not_configured", "archive_codenames": [], "packages": [], "truncated": False}, {
@@ -204,6 +222,98 @@ def read_apt(allowed, *, details=False):
         return (*result, evidence) if details else result
     import apt_pkg
 
+    if official_only:
+        # This runs in an isolated worker. Prepare the replacement source
+        # directory before libapt initializes and reads any configuration.
+        with TemporaryDirectory(prefix="mocu-apt-") as directory:
+            (Path(directory) / "sources.list").write_text(debian_archive_sources(allowed), encoding="ascii")
+            for key, value in {
+                "Dir::Etc": directory, "Dir::Etc::main": "-", "Dir::Etc::parts": "-",
+                "Dir::Etc::sourcelist": "sources.list", "Dir::Etc::sourceparts": "-",
+            }.items():
+                apt_pkg.config.set(key, value)
+            return read_apt_snapshot(apt_pkg, allowed, evidence, details=details, official_only=True,
+                                     source_matches=source_matches)
+    return read_apt_snapshot(apt_pkg, allowed, evidence, details=details, official_only=False,
+                             source_matches=source_matches, monitor_policy=monitor_policy)
+
+
+def source_tuple(records, package, version, verified):
+    metadata = set()
+    for entry in version.file_list:
+        if entry[0].id not in verified or not records.lookup(entry):
+            continue
+        name, revision = records.source_pkg or package, records.source_ver or version.ver_str
+        if matches(name, PACKAGE) and matches(revision, VERSION):
+            metadata.add((name, revision))
+    return next(iter(metadata)) if len(metadata) == 1 else (None, None)
+
+
+def verified_source_reader(apt_pkg, cache, verified, output):
+    records = apt_pkg.PackageRecords(cache)
+
+    def collect(name, installed):
+        source, version = source_tuple(records, name, installed, verified)
+        if source is not None and matches(installed.arch, ARCH):
+            suites = sorted({verified[file.id][0] for file, _ in installed.file_list if file.id in verified})
+            output.append([name, installed.arch, installed.ver_str, source, version, suites])
+
+    return collect
+
+
+def candidate_monitor(apt_pkg, cache, depcache, verified, evidence):
+    from .monitoring_contract import MAX_APT_ROWS
+
+    records = apt_pkg.PackageRecords(cache)
+    evidence.update(status="ok", omitted=0, candidates=[])
+    rows = evidence["candidates"]
+    simulations = 0
+
+    def collect(package, installed, candidate):
+        nonlocal simulations
+        if not matches(installed.arch, ARCH) or not matches(installed.ver_str, VERSION) or len(rows) >= MAX_APT_ROWS:
+            evidence["omitted"] += 1
+            evidence["status"] = "partial"
+            return
+        held = package.selected_state == apt_pkg.SELSTATE_HOLD
+        row = dict(package=package.name, arch=installed.arch, installed=installed.ver_str, candidate=None,
+                   candidate_source=None, candidate_source_version=None, candidate_security=None, candidate_suites=[], held=held,
+                   priority=None, plan="unknown")
+        if candidate is not None:
+            name, version = source_tuple(records, package.name, candidate, verified)
+            files = [file for file, _ in candidate.file_list if not file.not_source]
+            row.update(candidate=candidate.ver_str, candidate_source=name, candidate_source_version=version,
+                       candidate_security=any(verified[file.id][1] for file in files),
+                       candidate_suites=sorted({verified[file.id][0] for file in files}))
+            priority = depcache.policy.get_priority(candidate)
+            row["priority"] = priority if -1000000 <= priority <= 1000000 else None
+            if name is not None and not held and apt_pkg.version_compare(candidate.ver_str, installed.ver_str) > 0:
+                if simulations < 64:
+                    simulations += 1
+                    try:
+                        plan = apt_pkg.DepCache(cache)
+                        plan.set_candidate_ver(package, candidate)
+                        plan.mark_install(package)
+                        selected = plan.get_candidate_ver(package)
+                        if plan.broken_count:
+                            row["plan"] = "blocked"
+                        elif selected is not None and selected.ver_str == candidate.ver_str and (
+                            plan.marked_upgrade(package) or plan.marked_install(package)
+                        ):
+                            row["plan"] = "removals" if plan.del_count else "solvable"
+                        elif any(not any(dep.all_targets() for dep in alternatives)
+                                 for kind in ("PreDepends", "Depends")
+                                 for alternatives in candidate.depends_list.get(kind, ())):
+                            # libapt may reset the candidate when it cannot satisfy a dependency.
+                            row["plan"] = "blocked"
+                    except (SystemError, ValueError):
+                        pass
+        rows.append(row)
+
+    return collect
+
+
+def read_apt_snapshot(apt_pkg, allowed, evidence, *, details, official_only, source_matches, monitor_policy=False):
     apt_pkg.init_config()
     apt_pkg.config.set("Dir::Cache::pkgcache", "")
     apt_pkg.config.set("Dir::Cache::srcpkgcache", "")
@@ -220,22 +330,32 @@ def read_apt(allowed, *, details=False):
         }
         return (*result, evidence) if details else result
 
-    dependency_cache = apt_pkg.DepCache(cache)
+    # An isolated Debian list cannot establish the candidate of the host's
+    # configured APT sources and pinning policy.
+    depcache = None if official_only else apt_pkg.DepCache(cache)
+    candidate_for = (lambda _: None) if depcache is None else depcache.get_candidate_ver
     with open("/proc/sys/kernel/osrelease", encoding="ascii") as kernel_file:
         running_release = kernel_file.read(128).strip()
     if not matches(running_release, r"[0-9][a-z0-9.+~\-]{0,95}"):
         running_release = None
     evidence["unproven_installed_count"] = 0
+    sources = None
+    if source_matches:
+        sources = verified_source_reader(apt_pkg, cache, verified, evidence.setdefault("archive_sources", []))
+    monitor = candidate_monitor(apt_pkg, cache, depcache, verified, evidence.setdefault("policy_candidates", {})) if (
+        monitor_policy and depcache is not None
+    ) else None
     reports, kernels, running, apt_truncated, kernel_truncated = package_rows(
-        cache.packages, dependency_cache.get_candidate_ver, verified, apt_pkg.SELSTATE_HOLD, running_release,
+        cache.packages, candidate_for, verified, apt_pkg.SELSTATE_HOLD, running_release,
         newer=lambda other, current: apt_pkg.version_compare(other, current) > 0, coverage=evidence,
+        archive_sources=sources, monitor_candidate=monitor,
     )
     for path, before in ((lists, lists_before), (status_file, status_before)):
         after = path.stat()
         if (before.st_ino, before.st_ctime_ns) != (after.st_ino, after.st_ctime_ns):
             raise ValueError("apt_snapshot_changed")
     result = {
-        "status": "ok" if set(allowed) == set(found) else "partial",
+        "status": "ok" if not official_only and set(allowed) == set(found) else "partial",
         "archive_codenames": found, "packages": reports, "truncated": apt_truncated,
     }, {
         "status": "ok" if running is not None else "partial" if kernels else "not_available",

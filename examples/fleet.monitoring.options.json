@@ -1,0 +1,30 @@
+{
+  "sample_seconds": 2,
+  "system": true,
+  "debian_archive_view": true,
+  "installed_packages": true,
+  "interfaces": { "uplink": "eth0" },
+  "services": {},
+  "exports": {
+    "network_checks": {
+      "resolver": { "uid": 1001, "expected": { "dns_ok": true } }
+    }
+  },
+  "monitoring": {
+    "services": {
+      "time": { "unit": "systemd-timesyncd.service", "socket": null },
+      "worker": { "unit": "example-worker.service", "socket": "example-worker.socket" }
+    },
+    "timers": {
+      "nightly": {
+        "unit": "example-nightly.timer",
+        "job": "example-nightly.service",
+        "success": { "path": "/run/mocu-monitoring/nightly-success.json", "uid": 1001 }
+      }
+    },
+    "mounts": {
+      "system": { "path": "/", "filesystem": null },
+      "data": { "path": "/srv/example-data", "filesystem": "ext4" }
+    }
+  }
+}

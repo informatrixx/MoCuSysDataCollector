@@ -42,7 +42,7 @@ def read_os():
     return report
 
 
-def local_mounts(paths, *, include_types=False):
+def mount_entries(paths):
     allowed = set(paths)
     found = {}
     with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
@@ -53,8 +53,13 @@ def local_mounts(paths, *, include_types=False):
                 continue
             path = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), parts[4])
             if path in allowed:
-                found.setdefault(path, []).append(filesystem.split(maxsplit=1)[0])
-    mounts = {path: types[0] for path, types in found.items() if len(types) == 1 and types[0] in LOCAL_FILESYSTEMS}
+                found.setdefault(path, []).append((parts[0], parts[2], filesystem.split(maxsplit=1)[0]))
+    return found
+
+
+def local_mounts(paths, *, include_types=False):
+    mounts = {path: entries[0][2] for path, entries in mount_entries(paths).items()
+              if len(entries) == 1 and entries[0][2] in LOCAL_FILESYSTEMS}
     return mounts if include_types else set(mounts)
 
 
@@ -158,12 +163,16 @@ def run_worker(name, options, timeout):
                 pass
             worker.communicate()
             raise
-        if worker.returncode != 0 or len(result) > 512 * 1024:
+        limit = 512 * 1024
+        if name == "package_inventory" or name == "apt" and isinstance(options, dict) and options.get("source_matches"):
+            from .inventory_contract import MAX_INVENTORY_REPORT
+            limit = MAX_INVENTORY_REPORT
+        if worker.returncode != 0 or len(result) > limit:
             raise ValueError("worker_result")
         return decode(result)
 
 
-def collect(config, *, apt_details=False):
+def collect(config, *, apt_details=False, official_apt_only=False, apt_source_matches=False, apt_monitor_policy=False):
     report = {"schema_version": 1, "report_id": str(uuid.uuid4()), "host_id": config["host_id"],
               "collected_at": now(), "environment": config["environment"], "issues": []}
     report["os"] = read_os()
@@ -171,6 +180,12 @@ def collect(config, *, apt_details=False):
     try:
         if report["os"]["id"] == "debian":
             options = {"codenames": config["apt_codenames"]} if apt_details else config["apt_codenames"]
+            if apt_details and official_apt_only:
+                options["official_only"] = True
+            if apt_details and apt_source_matches:
+                options["source_matches"] = True
+            if apt_details and apt_monitor_policy:
+                options["monitor_policy"] = True
             apt, kernel, *extra = run_worker("apt", options, 65)
             if extra:
                 apt_evidence_details = extra[0]

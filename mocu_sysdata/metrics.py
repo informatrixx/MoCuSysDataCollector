@@ -61,7 +61,8 @@ def system_metrics(seconds):
         try:
             for line in read_text(f"/proc/pressure/{kind}", 1024).splitlines():
                 match = re.match(r"(some|full) avg10=([0-9]+\.[0-9]+) ", line)
-                if match:
+                # The kernel exposes a compatibility zero for host-wide CPU full pressure.
+                if match and (kind != "cpu" or match[1] != "full"):
                     values[f"{kind}_{match[1]}_pressure_bp"] = round(float(match[2]) * 100)
         except OSError:
             if "unsupported" not in issues:

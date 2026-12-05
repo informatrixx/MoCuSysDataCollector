@@ -1,0 +1,32 @@
+{
+  "recipient": "receiver@example.invalid",
+  "gpg_home": "/var/lib/mocu-fleet-receiver-sandbox/gnupg",
+  "retention_days": 30,
+  "notify_sandbox": false,
+  "hosts": {
+    "pilot-01": {
+      "sender": "collector@example.invalid",
+      "signer": "1234567890123456789012345678901234567890",
+      "environment": "sandbox",
+      "expected_interval_seconds": 129600,
+      "backup_max_age_seconds": 129600,
+      "monitoring": {
+        "roles": ["example-web"],
+        "timezone": "Europe/Vienna",
+        "reporting": "continuous",
+        "expected_from": null,
+        "offline": [],
+        "maintenance": [],
+        "network_checks": ["resolver"],
+        "kernel_package": null,
+        "services": { "time": { "mode": "required" }, "worker": { "mode": "socket" } },
+        "timers": { "nightly": { "interval_seconds": 86400, "grace_seconds": 7200, "max_job_seconds": 3600 } },
+        "mounts": {
+          "system": {},
+          "data": { "required": true, "warn_bp": 8500, "critical_bp": 9500, "min_available_bytes": 10737418240 }
+        },
+        "interfaces": { "uplink": { "carrier": true, "network_check": "resolver" } }
+      }
+    }
+  }
+}

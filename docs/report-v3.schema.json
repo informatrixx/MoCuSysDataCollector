@@ -1,0 +1,1639 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MoCuSysDataCollector status and inventory report v3",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "enum": [
+        3
+      ]
+    },
+    "host_id": {
+      "type": "string",
+      "pattern": "[a-z][a-z0-9-]{0,31}",
+      "maxLength": 32
+    },
+    "report_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "maxLength": 36
+    },
+    "collected_at": {
+      "type": "string",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+      "maxLength": 20,
+      "format": "date-time"
+    },
+    "environment": {
+      "enum": [
+        "sandbox",
+        "production"
+      ]
+    },
+    "legacy": {
+      "$ref": "report-v2.schema.json#/properties/legacy"
+    },
+    "modules": {
+      "$ref": "report-v2.schema.json#/properties/modules"
+    },
+    "inventory": {
+      "type": "object",
+      "properties": {
+        "packages": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "enum": [
+                "ok",
+                "not_configured"
+              ]
+            },
+            "observed_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+              "maxLength": 20,
+              "format": "date-time"
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 20000
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "package": {
+                    "type": "string",
+                    "pattern": "[a-z0-9][a-z0-9+.-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "arch": {
+                    "type": "string",
+                    "pattern": "[a-z0-9][a-z0-9-]{0,23}",
+                    "maxLength": 24
+                  },
+                  "installed": {
+                    "type": "string",
+                    "pattern": "[0-9][A-Za-z0-9.+:~\\-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "source_package": {
+                    "type": "string",
+                    "pattern": "[a-z0-9][a-z0-9+.-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "source_version": {
+                    "type": "string",
+                    "pattern": "[0-9][A-Za-z0-9.+:~\\-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "archive_source_match": {
+                    "type": "boolean"
+                  },
+                  "archive_suites": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "[a-z][a-z0-9-]{0,31}",
+                      "maxLength": 32
+                    },
+                    "maxItems": 16
+                  }
+                },
+                "required": [
+                  "package",
+                  "arch",
+                  "installed"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 20000
+            }
+          },
+          "required": [
+            "status",
+            "observed_at",
+            "count",
+            "entries"
+          ],
+          "additionalProperties": false
+        },
+        "docker": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "enum": [
+                "partial",
+                "not_configured",
+                "not_available",
+                "stale",
+                "error"
+              ]
+            },
+            "installed_components": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "package": {
+                    "type": "string",
+                    "pattern": "[a-z0-9][a-z0-9+.-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "arch": {
+                    "type": "string",
+                    "pattern": "[a-z0-9][a-z0-9-]{0,23}",
+                    "maxLength": 24
+                  },
+                  "installed": {
+                    "type": "string",
+                    "pattern": "[0-9][A-Za-z0-9.+:~\\-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "source_package": {
+                    "type": "string",
+                    "pattern": "[a-z0-9][a-z0-9+.-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "source_version": {
+                    "type": "string",
+                    "pattern": "[0-9][A-Za-z0-9.+:~\\-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "archive_source_match": {
+                    "type": "boolean"
+                  },
+                  "archive_suites": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "[a-z][a-z0-9-]{0,31}",
+                      "maxLength": 32
+                    },
+                    "maxItems": 16
+                  }
+                },
+                "required": [
+                  "package",
+                  "arch",
+                  "installed"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 24
+            },
+            "snapshot": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "snapshot_version": {
+                  "enum": [
+                    1
+                  ]
+                },
+                "observed_at": {
+                  "type": "string",
+                  "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                  "maxLength": 20,
+                  "format": "date-time"
+                },
+                "daemon_active": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "discovery": {
+                  "enum": [
+                    "systemd_cgroup_v2"
+                  ]
+                },
+                "containers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "alias": {
+                        "type": "string",
+                        "pattern": "[a-z][a-z0-9-]{0,31}",
+                        "maxLength": 32
+                      },
+                      "state": {
+                        "enum": [
+                          "populated_cgroup",
+                          "empty_cgroup",
+                          "unknown"
+                        ]
+                      },
+                      "resource_status": {
+                        "enum": [
+                          "ok",
+                          "partial",
+                          "not_available"
+                        ]
+                      },
+                      "resources": {
+                        "type": "object",
+                        "properties": {
+                          "replicas": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "runtime": {
+                            "enum": [
+                              "running",
+                              "stopped",
+                              "restarting",
+                              "paused",
+                              "created",
+                              "dead",
+                              null
+                            ]
+                          },
+                          "health": {
+                            "enum": [
+                              "healthy",
+                              "unhealthy",
+                              "starting",
+                              "none",
+                              null
+                            ]
+                          },
+                          "restart_count": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "oom_killed": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "oom_kills": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "exit_status": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 255
+                          },
+                          "started_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                            "maxLength": 20,
+                            "format": "date-time"
+                          },
+                          "finished_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                            "maxLength": 20,
+                            "format": "date-time"
+                          },
+                          "cpu_usage_nsec": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "memory_bytes": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "pids": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "io_read_bytes": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "io_write_bytes": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "rx_bytes": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "tx_bytes": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "cpu_quota_us": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "cpu_period_us": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "memory_limit_bytes": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "pid_limit": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "memory_limited": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "pids_limited": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "throttled_nsec": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "memory_pressure_bp": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 10000
+                          },
+                          "privileged": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "runs_as_root": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "additional_capability_count": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 128
+                          },
+                          "readonly_rootfs": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "apparmor": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "selinux": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "seccomp": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "host_pid": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "host_ipc": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "host_network": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "docker_socket_mount": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "system_bind_mount_count": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "network_count": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                          },
+                          "ipv6": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "restart_policy": {
+                            "enum": [
+                              "none",
+                              "always",
+                              "unless_stopped",
+                              "on_failure",
+                              null
+                            ]
+                          },
+                          "healthcheck": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "log_driver": {
+                            "enum": [
+                              "none",
+                              "json_file",
+                              "local",
+                              "journald",
+                              "other",
+                              null
+                            ]
+                          },
+                          "log_rotation": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "replicas",
+                          "runtime",
+                          "health",
+                          "restart_count",
+                          "oom_killed",
+                          "oom_kills",
+                          "exit_status",
+                          "started_at",
+                          "finished_at",
+                          "cpu_usage_nsec",
+                          "memory_bytes",
+                          "pids",
+                          "io_read_bytes",
+                          "io_write_bytes",
+                          "rx_bytes",
+                          "tx_bytes",
+                          "cpu_quota_us",
+                          "cpu_period_us",
+                          "memory_limit_bytes",
+                          "pid_limit",
+                          "memory_limited",
+                          "pids_limited",
+                          "throttled_nsec",
+                          "memory_pressure_bp",
+                          "privileged",
+                          "runs_as_root",
+                          "additional_capability_count",
+                          "readonly_rootfs",
+                          "apparmor",
+                          "selinux",
+                          "seccomp",
+                          "host_pid",
+                          "host_ipc",
+                          "host_network",
+                          "docker_socket_mount",
+                          "system_bind_mount_count",
+                          "network_count",
+                          "ipv6",
+                          "restart_policy",
+                          "healthcheck",
+                          "log_driver",
+                          "log_rotation"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "mount_status": {
+                        "enum": [
+                          "ok",
+                          "not_available",
+                          "unsupported",
+                          "changed",
+                          "limit"
+                        ]
+                      },
+                      "mounts": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "alias": {
+                              "type": "string",
+                              "pattern": "[a-z][a-z0-9-]{0,31}",
+                              "maxLength": 32
+                            },
+                            "parent_alias": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "pattern": "[a-z][a-z0-9-]{0,31}",
+                              "maxLength": 32
+                            },
+                            "filesystem": {
+                              "enum": [
+                                "overlay",
+                                "fuse.overlayfs",
+                                "tmpfs",
+                                "ext2",
+                                "ext3",
+                                "ext4",
+                                "xfs",
+                                "btrfs",
+                                "zfs",
+                                "nfs",
+                                "nfs4",
+                                "cifs",
+                                "smb3",
+                                "proc",
+                                "sysfs",
+                                "cgroup",
+                                "cgroup2",
+                                "devpts",
+                                "mqueue",
+                                "devtmpfs",
+                                "securityfs",
+                                "ramfs",
+                                "hugetlbfs",
+                                "fuse",
+                                "fuseblk",
+                                "other"
+                              ]
+                            },
+                            "read_only": {
+                              "type": "boolean"
+                            },
+                            "nosuid": {
+                              "type": "boolean"
+                            },
+                            "nodev": {
+                              "type": "boolean"
+                            },
+                            "noexec": {
+                              "type": "boolean"
+                            },
+                            "propagation": {
+                              "enum": [
+                                "private",
+                                "shared",
+                                "slave",
+                                "shared_slave",
+                                "unbindable",
+                                "unknown"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "alias",
+                            "parent_alias",
+                            "filesystem",
+                            "read_only",
+                            "nosuid",
+                            "nodev",
+                            "noexec",
+                            "propagation"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "maxItems": 512
+                      }
+                    },
+                    "required": [
+                      "alias",
+                      "state",
+                      "resource_status",
+                      "resources",
+                      "mount_status",
+                      "mounts"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "maxItems": 128
+                }
+              },
+              "required": [
+                "snapshot_version",
+                "observed_at",
+                "daemon_active",
+                "discovery",
+                "containers"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "status",
+            "installed_components",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "packages",
+        "docker"
+      ],
+      "additionalProperties": false
+    },
+    "monitoring": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "enum": [
+            1
+          ]
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "alias": {
+                "type": "string",
+                "pattern": "[a-z][a-z0-9-]{0,31}",
+                "maxLength": 32
+              },
+              "observed_at": {
+                "type": "string",
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "status": {
+                "enum": [
+                  "ok",
+                  "partial",
+                  "not_available",
+                  "error"
+                ]
+              },
+              "load": {
+                "enum": [
+                  "loaded",
+                  "not_found",
+                  "masked",
+                  "bad_setting",
+                  "error",
+                  "stub",
+                  "merged",
+                  null
+                ]
+              },
+              "active": {
+                "enum": [
+                  "active",
+                  "inactive",
+                  "failed",
+                  "activating",
+                  "deactivating",
+                  "reloading",
+                  "maintenance",
+                  null
+                ]
+              },
+              "sub": {
+                "enum": [
+                  "running",
+                  "exited",
+                  "dead",
+                  "failed",
+                  "auto_restart",
+                  "start",
+                  "stop",
+                  "waiting",
+                  "elapsed",
+                  "listening",
+                  "start_pre",
+                  "start_post",
+                  "stop_post",
+                  "final_sigterm",
+                  "final_sigkill",
+                  "deactivating",
+                  null
+                ]
+              },
+              "enablement": {
+                "enum": [
+                  "enabled",
+                  "enabled_runtime",
+                  "disabled",
+                  "static",
+                  "masked",
+                  "masked_runtime",
+                  "indirect",
+                  "generated",
+                  "transient",
+                  "linked",
+                  "linked_runtime",
+                  "alias",
+                  "bad",
+                  null
+                ]
+              },
+              "active_since": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "restart_count": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "result": {
+                "enum": [
+                  "success",
+                  "exit_code",
+                  "signal",
+                  "core_dump",
+                  "timeout",
+                  "watchdog",
+                  "resources",
+                  "start_limit_hit",
+                  "protocol",
+                  "oom_kill",
+                  "dependency",
+                  "skipped",
+                  null
+                ]
+              },
+              "exit_status": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 255
+              },
+              "started_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "finished_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "socket_active": {
+                "enum": [
+                  "active",
+                  "inactive",
+                  "failed",
+                  "activating",
+                  "deactivating",
+                  "reloading",
+                  "maintenance",
+                  null
+                ]
+              }
+            },
+            "required": [
+              "alias",
+              "observed_at",
+              "status",
+              "load",
+              "active",
+              "sub",
+              "enablement",
+              "active_since",
+              "restart_count",
+              "result",
+              "exit_status",
+              "started_at",
+              "finished_at",
+              "socket_active"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 16
+        },
+        "timers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "alias": {
+                "type": "string",
+                "pattern": "[a-z][a-z0-9-]{0,31}",
+                "maxLength": 32
+              },
+              "observed_at": {
+                "type": "string",
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "status": {
+                "enum": [
+                  "ok",
+                  "partial",
+                  "not_available",
+                  "error"
+                ]
+              },
+              "load": {
+                "enum": [
+                  "loaded",
+                  "not_found",
+                  "masked",
+                  "bad_setting",
+                  "error",
+                  "stub",
+                  "merged",
+                  null
+                ]
+              },
+              "active": {
+                "enum": [
+                  "active",
+                  "inactive",
+                  "failed",
+                  "activating",
+                  "deactivating",
+                  "reloading",
+                  "maintenance",
+                  null
+                ]
+              },
+              "active_since": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "persistent": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "job_matches": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "last_trigger_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "next_trigger_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "next_clock": {
+                "enum": [
+                  "realtime",
+                  "monotonic",
+                  null
+                ]
+              },
+              "job_active": {
+                "enum": [
+                  "active",
+                  "inactive",
+                  "failed",
+                  "activating",
+                  "deactivating",
+                  "reloading",
+                  "maintenance",
+                  null
+                ]
+              },
+              "job_result": {
+                "enum": [
+                  "success",
+                  "exit_code",
+                  "signal",
+                  "core_dump",
+                  "timeout",
+                  "watchdog",
+                  "resources",
+                  "start_limit_hit",
+                  "protocol",
+                  "oom_kill",
+                  "dependency",
+                  "skipped",
+                  null
+                ]
+              },
+              "job_exit_status": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 255
+              },
+              "job_started_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "job_finished_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "last_success_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "alias",
+              "observed_at",
+              "status",
+              "load",
+              "active",
+              "active_since",
+              "persistent",
+              "job_matches",
+              "last_trigger_at",
+              "next_trigger_at",
+              "next_clock",
+              "job_active",
+              "job_result",
+              "job_exit_status",
+              "job_started_at",
+              "job_finished_at",
+              "last_success_at"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 16
+        },
+        "mounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "alias": {
+                "type": "string",
+                "pattern": "[a-z][a-z0-9-]{0,31}",
+                "maxLength": 32
+              },
+              "observed_at": {
+                "type": "string",
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "status": {
+                "enum": [
+                  "ok",
+                  "partial",
+                  "not_available",
+                  "error"
+                ]
+              },
+              "present": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "matches": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "filesystem": {
+                "enum": [
+                  "ext2",
+                  "ext3",
+                  "ext4",
+                  "xfs",
+                  "btrfs",
+                  "zfs",
+                  "f2fs",
+                  "jfs",
+                  "bcachefs",
+                  "tmpfs",
+                  "nfs",
+                  "nfs4",
+                  "cifs",
+                  "smb3",
+                  "overlay",
+                  "fuse",
+                  null
+                ]
+              },
+              "read_only": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "total_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "free_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "available_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "total_inodes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "free_inodes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "same_mount": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "alias",
+              "observed_at",
+              "status",
+              "present",
+              "matches",
+              "filesystem",
+              "read_only",
+              "total_bytes",
+              "free_bytes",
+              "available_bytes",
+              "total_inodes",
+              "free_inodes",
+              "same_mount"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 16
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "alias": {
+                "type": "string",
+                "pattern": "[a-z][a-z0-9-]{0,31}",
+                "maxLength": 32
+              },
+              "observed_at": {
+                "type": "string",
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              },
+              "status": {
+                "enum": [
+                  "ok",
+                  "partial",
+                  "not_available",
+                  "error"
+                ]
+              },
+              "carrier": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "state": {
+                "enum": [
+                  "up",
+                  "down",
+                  "unknown",
+                  "dormant",
+                  "lowerlayerdown",
+                  "testing",
+                  "notpresent",
+                  null
+                ]
+              },
+              "mtu": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 1048576
+              },
+              "window_seconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "samples": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 96
+              },
+              "counter_reset": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "bond_members": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 64
+              },
+              "bond_members_up": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 64
+              },
+              "bond_failover": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "rx_bytes_delta": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "rx_errors_delta": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "rx_drops_delta": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "tx_bytes_delta": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "tx_errors_delta": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "tx_drops_delta": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              }
+            },
+            "required": [
+              "alias",
+              "observed_at",
+              "status",
+              "carrier",
+              "state",
+              "mtu",
+              "window_seconds",
+              "samples",
+              "counter_reset",
+              "bond_members",
+              "bond_members_up",
+              "bond_failover",
+              "rx_bytes_delta",
+              "rx_errors_delta",
+              "rx_drops_delta",
+              "tx_bytes_delta",
+              "tx_errors_delta",
+              "tx_drops_delta"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 16
+        },
+        "system": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "alias": {
+              "type": "string",
+              "pattern": "[a-z][a-z0-9-]{0,31}",
+              "maxLength": 32
+            },
+            "observed_at": {
+              "type": "string",
+              "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+              "maxLength": 20,
+              "format": "date-time"
+            },
+            "status": {
+              "enum": [
+                "ok",
+                "partial",
+                "not_available",
+                "error"
+              ]
+            },
+            "boot_changed": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "window_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "samples": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 96
+            },
+            "counter_reset": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "swap_pages_in_delta": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "swap_pages_out_delta": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "oom_kills_delta": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            }
+          },
+          "required": [
+            "alias",
+            "observed_at",
+            "status",
+            "boot_changed",
+            "window_seconds",
+            "samples",
+            "counter_reset",
+            "swap_pages_in_delta",
+            "swap_pages_out_delta",
+            "oom_kills_delta"
+          ],
+          "additionalProperties": false
+        },
+        "apt": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "enum": [
+                "not_configured",
+                "ok",
+                "partial",
+                "not_available"
+              ]
+            },
+            "omitted": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "candidates": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "package": {
+                    "type": "string",
+                    "pattern": "[a-z0-9][a-z0-9+.-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "arch": {
+                    "type": "string",
+                    "pattern": "[a-z0-9][a-z0-9-]{0,23}",
+                    "maxLength": 24
+                  },
+                  "installed": {
+                    "type": "string",
+                    "pattern": "[0-9][A-Za-z0-9.+:~\\-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "candidate": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "[0-9][A-Za-z0-9.+:~\\-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "candidate_source": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "[a-z0-9][a-z0-9+.-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "candidate_source_version": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "[0-9][A-Za-z0-9.+:~\\-]{0,127}",
+                    "maxLength": 128
+                  },
+                  "candidate_security": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "candidate_suites": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "[a-z][a-z0-9-]{0,31}",
+                      "maxLength": 32
+                    },
+                    "maxItems": 16
+                  },
+                  "held": {
+                    "type": "boolean"
+                  },
+                  "priority": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": -1000000,
+                    "maximum": 1000000
+                  },
+                  "plan": {
+                    "enum": [
+                      "unknown",
+                      "solvable",
+                      "blocked",
+                      "removals"
+                    ]
+                  }
+                },
+                "required": [
+                  "package",
+                  "arch",
+                  "installed",
+                  "candidate",
+                  "candidate_source",
+                  "candidate_source_version",
+                  "candidate_security",
+                  "candidate_suites",
+                  "held",
+                  "priority",
+                  "plan"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 160
+            }
+          },
+          "required": [
+            "status",
+            "omitted",
+            "candidates"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "version",
+        "services",
+        "timers",
+        "mounts",
+        "interfaces",
+        "system",
+        "apt"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schema_version",
+    "host_id",
+    "report_id",
+    "collected_at",
+    "environment",
+    "legacy",
+    "modules",
+    "inventory"
+  ],
+  "additionalProperties": false
+}

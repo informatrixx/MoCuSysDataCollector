@@ -12,7 +12,7 @@ from .contracts import (
 from .debian_apt import archive_freshness
 from .fleet_contract import (
     EXPORT_SCHEMAS, MAX_EXPORT_AGE, MAX_EXPORTS, MAX_REPORT, MAX_ROWS, METRICS, NATIVE, SYSTEM_STATES,
-    missing_expected_fields, record, section, validate_report, values_for,
+    missing_expected_fields, record, report_limit, section, validate_report, values_for,
 )
 from .mail import atomic_write
 
@@ -29,14 +29,21 @@ def load_options(path):
 def options_for(options):
     if not isinstance(options, dict):
         raise ValueError("config_type")
-    options = {"legacy_apt_view": False, **options}
-    fields(options, ("sample_seconds", "system", "interfaces", "services", "exports", "legacy_apt_view"))
-    if type(options["legacy_apt_view"]) is not bool or type(options["system"]) is not bool or (
+    optional_switches = ("legacy_apt_view", "debian_archive_view", "installed_packages", "docker_inventory")
+    options = {"monitoring": None, **dict.fromkeys(optional_switches, False), **options}
+    fields(options, ("sample_seconds", "system", "interfaces", "services", "exports", "legacy_apt_view",
+                     "debian_archive_view", "installed_packages", "docker_inventory", "monitoring"))
+    if any(type(options[key]) is not bool for key in ("system", *optional_switches)) or (
         type(options["sample_seconds"]) is not int
     ) or not (
         0 <= options["sample_seconds"] <= 5
     ):
         raise ValueError("sampling")
+    if options["legacy_apt_view"] and options["debian_archive_view"]:
+        raise ValueError("multiple_apt_views")
+    if options["monitoring"] is not None:
+        from .monitoring import profile_for
+        profile_for(options["monitoring"])
     for key in ("interfaces", "services", "exports"):
         if not isinstance(options[key], dict):
             raise ValueError("mapping")
@@ -172,8 +179,14 @@ def trim(report):
 
 
 def collect_v2(config, options, sample_state=None):
-    apt_config = config if options.get("legacy_apt_view") is True else {**config, "apt_codenames": []}
-    legacy, apt = collect(apt_config, apt_details=True)
+    official_only = options.get("debian_archive_view") is True
+    inventory_packages = options.get("installed_packages", False)
+    profile = options.get("monitoring")
+    monitor_policy = profile is not None and options.get("legacy_apt_view") is True
+    apt_config = config if official_only or options.get("legacy_apt_view") is True else {**config, "apt_codenames": []}
+    legacy, apt = collect(apt_config, apt_details=True, official_apt_only=official_only,
+                          apt_source_matches=inventory_packages,
+                          **({"apt_monitor_policy": True} if monitor_policy else {}))
     instant = timestamp(now())
     report = {key: legacy[key] for key in ("host_id", "report_id", "collected_at", "environment")}
     report.update(schema_version=2, legacy=legacy)
@@ -199,6 +212,20 @@ def collect_v2(config, options, sample_state=None):
         modules[name] = section(rows)
     report["modules"] = modules
     trim(report)
+    if inventory_packages or options.get("docker_inventory") or profile is not None:
+        from .fleet_inventory import collect_inventory
+        report["inventory"] = collect_inventory(inventory_packages, options.get("docker_inventory", False),
+                                                 apt.get("archive_sources", ()))
+        report["schema_version"] = 3
+        if profile is not None:
+            from .monitoring import collect as monitor
+            apt_policy = apt.get("policy_candidates", {
+                "status": "not_available" if monitor_policy else "not_configured", "omitted": 0, "candidates": [],
+            })
+            report["monitoring"] = monitor(profile, apt_policy, sample_state, instant, system, interfaces,
+                                           options["interfaces"])
+        if len(encode(report)) > report_limit(3):
+            raise ValueError("inventory_report_budget")
     validate_report(report)
     return report
 

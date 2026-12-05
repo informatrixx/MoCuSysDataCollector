@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Debian security data twice daily
+
+[Timer]
+OnCalendar=*-*-* 08,20:15:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
