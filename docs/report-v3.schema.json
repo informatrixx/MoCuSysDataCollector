@@ -259,7 +259,8 @@
                 "discovery": {
                   "enum": [
                     "systemd_cgroup_v2",
-                    "approved_cgroup_v2"
+                    "approved_cgroup_v2",
+                    "active_systemd_cgroup_v2"
                   ]
                 },
                 "containers": {
@@ -761,6 +762,34 @@
                     "additionalProperties": false
                   },
                   "maxItems": 128
+                },
+                "coverage": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "complete",
+                        "changed",
+                        "limit",
+                        "unsupported",
+                        "unverified_empty",
+                        "error"
+                      ]
+                    },
+                    "active_count": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "maximum": 128
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "active_count"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "required": [

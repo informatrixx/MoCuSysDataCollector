@@ -589,7 +589,7 @@ def monitor(db, config, instant, tracker):
                     )
                     status["cron"].append({**row, "status": "stale" if stale else row["status"]})
         if profile["pilot_profile"]:
-            from .pilot_profile import approved_policy_current, coverage, docker_state, indexes_current, storage_history
+            from .pilot_profile import approved_policy_current, coverage, docker_aliases, docker_state, indexes_current, storage_history
             status["coverage"] = coverage(report, profile, instant, latest_good)
             if latest_good:
                 apt_policy = report.get("monitoring", {}).get("apt", {})
@@ -603,7 +603,11 @@ def monitor(db, config, instant, tracker):
                 status["apt_policy"] = {"status": state, "candidate_count": candidate_count if usable else None,
                                         "index_current": current_indexes, "observed_at": policy_observed}
                 status["docker_roles"] = [docker_state(report, alias, instant)
-                                         for alias in profile["coverage_aliases"].get("docker_containers", [])]
+                                         for alias in docker_aliases(report, profile["coverage_aliases"].get("docker_containers", []), instant)]
+                snapshot = report.get("inventory", {}).get("docker", {}).get("snapshot") or {}
+                if "coverage" in snapshot:
+                    status["docker_discovery"] = {**snapshot["coverage"], "observed_at": snapshot["observed_at"],
+                                                  "source_status": report["inventory"]["docker"]["status"]}
                 status["storage_categories"] = storage_history(
                     reports, profile["coverage_aliases"].get("storage_categories", []), instant
                 )

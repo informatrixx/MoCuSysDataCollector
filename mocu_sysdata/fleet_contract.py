@@ -324,6 +324,9 @@ def validate_report(report, raw_size=None):
             raise ValueError("docker_inventory_policy")
         snapshot = docker["snapshot"]
         if snapshot is not None:
+            from .inventory_contract import check_docker_discovery
+
+            check_docker_discovery(snapshot)
             containers = snapshot["containers"]
             if len({item["alias"] for item in containers}) != len(containers):
                 raise ValueError("container_inventory_alias")

@@ -5,6 +5,7 @@
   "installed_packages": true,
   "split_inventory": true,
   "docker_inventory": true,
+  "docker_all_active": true,
   "nodesource_inventory": false,
   "interfaces": { "uplink": "eth0" },
   "services": {},
@@ -26,7 +27,7 @@
     "host_mount_export": { "path": "/run/mocu-fleet-mounts/mounts.json", "uid": 1003 },
     "apt_policy": { "path": "/run/mocu-apt-evidence/policy.json", "uid": 0 },
     "cron": {},
-    "docker_roles": ["worker"],
+    "docker_roles": [],
     "services": {
       "docker": { "unit": "docker.service", "socket": null }
     },
