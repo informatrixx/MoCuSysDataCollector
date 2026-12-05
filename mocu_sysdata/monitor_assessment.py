@@ -319,13 +319,9 @@ def apt_indexes_current(report, instant):
 def package_candidates(report, fixes, instant):
     monitor = report.get("monitoring", {}).get("apt", {})
     if report.get("delivery", {}).get("kind") == "operations":
-        from .pilot_profile import indexes_current
-        at = monitor.get("observed_at")
-        fresh = monitor.get("source") == "approved_export" and at and (
-            0 <= (instant - timestamp(at)).total_seconds() < MAX_EXPORT_AGE
-            and indexes_current(report, instant)
-        )
-        fresh = bool(fresh)
+        from .pilot_profile import approved_policy_current, indexes_current
+
+        fresh = approved_policy_current(monitor, instant) and indexes_current(report, instant)
     else:
         fresh = apt_indexes_current(report, instant)
     suites = debian_tracker.release_suites(debian_tracker.release_of(report))
@@ -593,15 +589,13 @@ def monitor(db, config, instant, tracker):
                     )
                     status["cron"].append({**row, "status": "stale" if stale else row["status"]})
         if profile["pilot_profile"]:
-            from .pilot_profile import coverage, docker_state, indexes_current, storage_history
+            from .pilot_profile import approved_policy_current, coverage, docker_state, indexes_current, storage_history
             status["coverage"] = coverage(report, profile, instant, latest_good)
             if latest_good:
                 apt_policy = report.get("monitoring", {}).get("apt", {})
                 policy_observed = apt_policy.get("observed_at")
                 current_indexes = indexes_current(report, instant)
-                usable = apt_policy.get("source") == "approved_export" and policy_observed and current_indexes and (
-                    0 <= (instant - timestamp(policy_observed)).total_seconds() < MAX_EXPORT_AGE
-                )
+                usable = current_indexes and approved_policy_current(apt_policy, instant)
                 candidate_count = len(apt_policy.get("candidates", ()))
                 state = "unknown" if not usable else "partial" if apt_policy["status"] != "ok" else (
                     "observed_candidates" if candidate_count else "none_in_evaluated_scope"

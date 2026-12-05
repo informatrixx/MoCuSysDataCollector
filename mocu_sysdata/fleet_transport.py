@@ -20,6 +20,11 @@ from .inventory_contract import MAX_INVENTORY_REPORT
 from .mail import atomic_write, state_directory, SUBJECT, UUID_PATTERN
 from .report_delivery import MAX_OPERATIONS_REPORT, kind, read_bundle
 
+ACCEPTANCE_AGE = timedelta(hours=72)
+INVENTORY_BACKOFF = timedelta(hours=1)
+MAX_ATTEMPTS = 3
+MAX_INVENTORY_ATTEMPTS = 6
+
 MAX_MIME = 128 * 1024
 MAX_INVENTORY_MIME = 3 * 1024 * 1024
 MAX_OPERATIONS_MIME = 384 * 1024
@@ -196,39 +201,79 @@ def submit(message, config):
     return result.returncode == 0
 
 
+def request_inventory_refresh(state, identifier, at, reason):
+    refresh = state["refresh"]
+    if refresh is None or at >= refresh["at"]:
+        state["refresh"] = {"id": identifier, "at": at, "reason": reason}
+
+
 def read_queue(directory, route, instant):
-    empty_state = {"route": route, "last": None, "snapshot": None, "pending": []}
+    empty_state = {"version": 2, "route": route, "last": None, "snapshot": None, "pending": [], "refresh": None}
     try:
         state = decode(protected_file((directory / "queue.json").absolute(), os.geteuid(), MAX_QUEUE_BYTES))
     except FileNotFoundError:
         return empty_state
     if not isinstance(state, dict):
         raise ValueError("queue_shape")
-    state = {"snapshot": None, **state}
-    fields(state, ("route", "last", "snapshot", "pending"))
-    if state["route"] != route:
+    if state.get("route") != route:
         return empty_state
-    if any(value is not None and not matches(value, UUID_PATTERN) for value in (state["last"], state["snapshot"])):
+    legacy = "version" not in state
+    if legacy:
+        fields(state, ("route", "last", "pending", "snapshot") if "snapshot" in state else ("route", "last", "pending"))
+        # The old marker represented enqueueing. Resending when its outcome is
+        # unknown is safe because the receiver deduplicates the signed ID.
+        legacy_snapshot = state.get("snapshot")
+        state = {**empty_state, **state, "snapshot": None}
+    fields(state, empty_state)
+    if type(state["version"]) is not int or state["version"] != 2 or (
+        state["last"] is not None and not matches(state["last"], UUID_PATTERN)
+    ):
         raise ValueError("queue_id")
+    if state["snapshot"] is not None:
+        fields(state["snapshot"], ("id", "at"))
+        if not matches(state["snapshot"]["id"], UUID_PATTERN):
+            raise ValueError("queue_snapshot")
+        timestamp(state["snapshot"]["at"])
+    refresh = state["refresh"]
+    if refresh is not None:
+        fields(refresh, ("id", "at", "reason"))
+        timestamp(refresh["at"])
+        if not matches(refresh["id"], UUID_PATTERN) or refresh["reason"] not in ("attempts", "expired"):
+            raise ValueError("queue_refresh")
     entries = state["pending"]
     if not isinstance(entries, list) or len(entries) > 3:
         raise ValueError("queue_limit")
-    pending = []
+    pending, ids = [], set()
     for entry in entries:
-        fields(entry, ("id", "at", "tries", "mime"))
+        if legacy:
+            fields(entry, ("id", "at", "tries", "mime"))
+            entry = {**entry, "inventory": entry["id"] == legacy_snapshot, "retry_at": None}
+        fields(entry, ("id", "at", "tries", "mime", "inventory", "retry_at"))
         stamp = timestamp(entry["at"])
-        if not matches(entry["id"], UUID_PATTERN) or type(entry["tries"]) is not int or not 0 <= entry["tries"] <= 3:
+        if not matches(entry["id"], UUID_PATTERN) or entry["id"] in ids or type(entry["inventory"]) is not bool:
             raise ValueError("queue_entry")
-        if entry["tries"] < 3 and timedelta(0) <= instant - stamp < timedelta(hours=72):
-            raw = base64.b64decode(entry["mime"], validate=True)
-            if len(raw) > MAX_INVENTORY_MIME:
-                raise ValueError("queue_message")
-            pending.append(entry)
+        ids.add(entry["id"])
+        limit = MAX_INVENTORY_ATTEMPTS if entry["inventory"] else MAX_ATTEMPTS
+        if type(entry["tries"]) is not int or not 0 <= entry["tries"] <= limit:
+            raise ValueError("queue_attempts")
+        if entry["retry_at"] is not None:
+            timestamp(entry["retry_at"])
+            if not entry["inventory"] or entry["tries"] < MAX_ATTEMPTS:
+                raise ValueError("queue_backoff")
+        expired = not timedelta(0) <= instant - stamp < ACCEPTANCE_AGE
+        if expired or entry["tries"] == limit:
+            if entry["inventory"]:
+                request_inventory_refresh(state, entry["id"], entry["at"], "expired" if expired else "attempts")
+            continue
+        raw = base64.b64decode(entry["mime"], validate=True)
+        if not 0 < len(raw) <= MAX_INVENTORY_MIME:
+            raise ValueError("queue_message")
+        pending.append(entry)
     state["pending"] = pending
     return state
 
 
-def send_pending(config, directory, report=None, submit_mail=submit):
+def send_pending(config, directory, report=None, submit_mail=submit, *, refresh_path=None):
     state_directory(directory)
     with os.fdopen(os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb+") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -244,47 +289,82 @@ def send_pending(config, directory, report=None, submit_mail=submit):
             if "operations" in report:
                 operations, snapshot = read_bundle(report)
                 if snapshot is not None:
-                    documents.append(("snapshot", snapshot))
-                documents.append(("last", operations))
+                    documents.append((True, snapshot))
+                documents.append((False, operations))
             elif config.get("require_split"):
                 raise ValueError("transport_split_required")
             else:
-                documents.append(("last", report))
+                documents.append((False, report))
         accepted = True
-        for marker, document in documents:
-            if document["report_id"] == state[marker]:
+        current_snapshot_id = None
+        for inventory, document in documents:
+            identifier, at = document["report_id"], document["collected_at"]
+            previous_id = state["last"]
+            if inventory:
+                current_snapshot_id = identifier
+                previous_id = (state["snapshot"] or {}).get("id")
+            if identifier == previous_id or any(row["id"] == identifier for row in pending):
                 continue
-            age = instant - timestamp(document["collected_at"])
-            if not timedelta(0) <= age < timedelta(hours=72):
-                if marker == "snapshot":
-                    print("inventory_snapshot_requires_refresh", file=sys.stderr)
-                    accepted = False
+            age = instant - timestamp(at)
+            if not timedelta(0) <= age < ACCEPTANCE_AGE:
+                if inventory:
+                    request_inventory_refresh(state, identifier, at, "expired")
+                continue
+            if inventory and state["refresh"] is not None and state["refresh"]["id"] == identifier:
                 continue
             if len(pending) == 3:
                 print("encrypted_queue_full", file=sys.stderr)
                 accepted = False
                 break
             raw = encrypted_message(document, config)
-            pending.append({"id": document["report_id"], "at": document["collected_at"], "tries": 0,
+            pending.append({"id": identifier, "at": at, "tries": 0, "inventory": inventory, "retry_at": None,
                             "mime": base64.b64encode(raw).decode("ascii")})
-            state[marker] = document["report_id"]
+            if not inventory:
+                state["last"] = identifier
         path = directory / "queue.json"
         payload = encode(state)
         if len(payload) > MAX_QUEUE_BYTES:
             raise ValueError("queue_budget")
         atomic_write(path, payload)
         for row in list(pending):
+            if row["retry_at"] is not None and instant < timestamp(row["retry_at"]):
+                print("inventory_snapshot_retry_deferred", file=sys.stderr)
+                accepted = False
+                continue
             row["tries"] += 1
+            if row["inventory"] and row["tries"] == MAX_ATTEMPTS:
+                row["retry_at"] = (instant + INVENTORY_BACKOFF).strftime("%Y-%m-%dT%H:%M:%SZ")
             atomic_write(path, encode(state))
             try:
                 handed_off = submit_mail(base64.b64decode(row["mime"]), config)
             except (OSError, ValueError, subprocess.SubprocessError):
                 handed_off = False
-            if handed_off or row["tries"] >= 3:
+            limit = MAX_INVENTORY_ATTEMPTS if row["inventory"] else MAX_ATTEMPTS
+            if handed_off or row["tries"] >= limit:
                 pending.remove(row)
+                if row["inventory"]:
+                    if handed_off:
+                        previous = state["snapshot"]
+                        if (previous is None or row["at"] > previous["at"]
+                                or (row["at"] == previous["at"] and row["id"] == current_snapshot_id)):
+                            state["snapshot"] = {"id": row["id"], "at": row["at"]}
+                        refresh = state["refresh"]
+                        if refresh is not None and row["at"] >= refresh["at"]:
+                            state["refresh"] = None
+                    else:
+                        request_inventory_refresh(state, row["id"], row["at"], "attempts")
             atomic_write(path, encode(state))
             print("encrypted_handoff_accepted" if handed_off else "encrypted_handoff_failed", file=sys.stderr)
             accepted &= handed_off
+        refresh = state["refresh"]
+        if refresh is not None and (current_snapshot_id is None or refresh["id"] == current_snapshot_id):
+            print("inventory_snapshot_requires_refresh", file=sys.stderr)
+            accepted = False
+        if refresh_path is not None:
+            parent = refresh_path.parent.lstat()
+            if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+                raise ValueError("inventory_feedback_parent")
+            atomic_write(refresh_path, encode({"snapshot_id": refresh["id"] if refresh else None}), mode=0o644)
         return accepted
 
 
@@ -293,6 +373,7 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--inventory-refresh", type=Path)
     parser.add_argument("--send", action="store_true", required=True)
     args = parser.parse_args()
     try:
@@ -306,7 +387,7 @@ def main():
                 validate_report(report, len(raw))
         except FileNotFoundError:
             report = None
-        return 0 if send_pending(config, args.state, report) else 1
+        return 0 if send_pending(config, args.state, report, refresh_path=args.inventory_refresh) else 1
     except ValueError as error:
         code = str(error)
         print(code if code in ("report_budget", "mime_budget", "queue_budget", "file_size")

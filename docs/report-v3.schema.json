@@ -1554,6 +1554,19 @@
                 "boolean",
                 "null"
               ]
+            },
+            "cpu_samples": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 96
+            },
+            "cpu_window_seconds": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9223372036854775807
             }
           },
           "required": [
@@ -1708,6 +1721,9 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 9223372036854775807
+            },
+            "generation_verified": {
+              "type": "boolean"
             }
           },
           "required": [
