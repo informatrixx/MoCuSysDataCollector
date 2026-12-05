@@ -188,7 +188,8 @@ def package_rows(packages, candidate_for, verified, hold_state, running_release,
 
         if security or (visible_candidate is not None and newer(visible_candidate, installed.ver_str)):
             if monitor_candidate is not None:
-                monitor_candidate(package, installed, candidate if visible_candidate is not None else None)
+                monitor_candidate(package, installed.arch, visible_installed,
+                                  candidate if visible_candidate is not None else None)
             apt_truncated |= len(security) > 12
             reports.append({
                 "package": name, "arch": arch, "installed": visible_installed,
@@ -269,14 +270,14 @@ def candidate_monitor(apt_pkg, cache, depcache, verified, evidence):
     rows = evidence["candidates"]
     simulations = 0
 
-    def collect(package, installed, candidate):
+    def collect(package, arch, installed_version, candidate):
         nonlocal simulations
-        if not matches(installed.arch, ARCH) or not matches(installed.ver_str, VERSION) or len(rows) >= MAX_APT_ROWS:
+        if installed_version is None or not matches(arch, ARCH) or len(rows) >= MAX_APT_ROWS:
             evidence["omitted"] += 1
             evidence["status"] = "partial"
             return
         held = package.selected_state == apt_pkg.SELSTATE_HOLD
-        row = dict(package=package.name, arch=installed.arch, installed=installed.ver_str, candidate=None,
+        row = dict(package=package.name, arch=arch, installed=installed_version, candidate=None,
                    candidate_source=None, candidate_source_version=None, candidate_security=None, candidate_suites=[], held=held,
                    priority=None, plan="unknown")
         if candidate is not None:
@@ -287,7 +288,7 @@ def candidate_monitor(apt_pkg, cache, depcache, verified, evidence):
                        candidate_suites=sorted({verified[file.id][0] for file in files}))
             priority = depcache.policy.get_priority(candidate)
             row["priority"] = priority if -1000000 <= priority <= 1000000 else None
-            if name is not None and not held and apt_pkg.version_compare(candidate.ver_str, installed.ver_str) > 0:
+            if name is not None and not held and apt_pkg.version_compare(candidate.ver_str, installed_version) > 0:
                 if simulations < 64:
                     simulations += 1
                     try:

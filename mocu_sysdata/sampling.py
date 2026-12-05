@@ -230,6 +230,8 @@ def monitoring_windows(directory, instant, system, interfaces, interface_names):
                 and instant - WINDOW <= timestamp(row["at"]) < instant] if directory else []
     except (OSError, ValueError, RecursionError):
         rows = []
+    # Reserve one slot for the current snapshot in both reported windows.
+    rows = rows[-(LIMIT - 1):]
     boot = current_boot()
     boot_changed = None if not rows or rows[-1]["boot"] is None or boot is None else any(
         row["boot"] is not None and row["boot"] != boot for row in rows

@@ -567,7 +567,7 @@ def main():
             else:
                 tracker = available_tracker(args.state, instant)
                 output["analysis"] = debian_tracker.evaluate(report, tracker, offset=args.offset or 0)
-                sys.stdout.buffer.write(encode(output) + b"\n")
+            sys.stdout.buffer.write(encode(output) + b"\n")
         return 0
     except (OSError, ValueError, RecursionError, ImportError, sqlite3.Error, subprocess.SubprocessError):
         print("receiver_operation_failed", file=sys.stderr)

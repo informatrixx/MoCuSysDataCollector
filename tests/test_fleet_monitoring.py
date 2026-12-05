@@ -1,14 +1,15 @@
+import subprocess
 import tempfile
 import unittest
-import subprocess
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from mocu_sysdata import debian_tracker, debian_versions, fleet_receiver, monitor_assessment, monitoring, sampling
-from mocu_sysdata.contracts import decode, encode, timestamp
-from mocu_sysdata.fleet_contract import validate_report
+from mocu_sysdata.contracts import decode, encode, now, timestamp
+from mocu_sysdata.fleet_contract import record, validate_report
+from mocu_sysdata.mail import atomic_write
 from mocu_sysdata.monitoring_contract import INTERFACE_COUNTERS, SYSTEM_COUNTERS
 from test_fleet import SOURCE_DIR, measured, report_at
 
@@ -207,14 +208,38 @@ class MonitoringTests(unittest.TestCase):
             debian_versions.backend.cache_clear()
             debian_versions.compare.cache_clear()
 
-    def test_native_apt_plan_uses_real_depcache_without_installing(self):
+    def test_comparison_failures_leave_other_host_checks_available(self):
+        config = profile(monitoring={"mounts": {"data": {}}})
+        report, tracker = apt_fixture()
+        report["monitoring"]["mounts"] = [row("mounts", "data", present=False, matches=False)]
+        for error in (ValueError("test version comparison"), subprocess.TimeoutExpired("synthetic-comparator", 3)):
+            with (
+                self.subTest(error=type(error).__name__),
+                patch.object(debian_tracker, "compare", side_effect=error),
+                tempfile.TemporaryDirectory() as temp,
+                fleet_receiver.database(Path(temp)) as db,
+            ):
+                evaluation = debian_tracker.evaluate(report, tracker, group_fixes=True)
+                self.assertEqual(evaluation["status"], "not_available")
+                self.assertIsNone(evaluation["version_backend"])
+                self.assertEqual(evaluation["findings"], [])
+                self.assertEqual(evaluation["grouped_fixes"], [])
+                fleet_receiver.store(db, report, config, TIME)
+                monitor_assessment.record_route(db, config, TIME, "ok")
+                db.commit()
+                status = monitor_assessment.monitor(db, config, TIME, tracker)
+                self.assertEqual({event["code"] for event in status["events"]}, {"tracker_gap", "mount_missing"})
+                self.assertEqual(status["hosts"][0]["package_security"]["status"], "not_available")
+
+    def test_native_apt_policy_keeps_private_versions_out_of_the_report_without_inventory(self):
         body = r'''
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import apt_pkg
-from mocu_sysdata.contracts import validate
-from mocu_sysdata.debian_apt import candidate_monitor
+from mocu_sysdata import collectors, debian_apt, fleet
+from mocu_sysdata.contracts import encode, validate
 from mocu_sysdata.monitoring_contract import APT_POLICY_ROW
 
 with TemporaryDirectory(prefix="mocu-apt-test-") as directory:
@@ -234,31 +259,84 @@ with TemporaryDirectory(prefix="mocu-apt-test-") as directory:
     def stanza(package, version, fields):
         return f"Package: {package}\nVersion: {version}\nArchitecture: amd64\nDescription: fixture\n{fields}\n\n"
 
-    packages = ("fixture-ok", "fixture-blocked")
-    (root / "status").write_text("".join(stanza(name, "1.0", "Status: install ok installed") for name in packages))
+    public = ("fixture-ok", "fixture-blocked")
+    local_version = "1.0+LOCAL-CANARY-NOT-FOR-EXPORT"
+    (root / "status").write_text(
+        "".join(stanza(name, "1.0", "Status: install ok installed") for name in public)
+        + stanza("fixture-local", local_version, "Status: install ok installed")
+    )
     cache_name = apt_pkg.uri_to_filename(f"file:{root}/repo/dists/trixie-security/main/binary-amd64/Packages")
     (root / "lists" / cache_name).write_text(
         stanza("fixture-ok", "2.0", "Filename: pool/fixture.deb\nSize: 4")
         + stanza("fixture-blocked", "2.0", "Filename: pool/fixture2.deb\nSize: 4\nDepends: fixture-dependency-absent")
+        + stanza("fixture-local", "2.0", "Filename: pool/local-replacement.deb\nSize: 4")
+        + "".join(stanza(name, "1.0", f"Filename: pool/{name}-old.deb\nSize: 4") for name in public)
     )
-    apt_pkg.init_system()
-    cache = apt_pkg.Cache()
-    policy = apt_pkg.DepCache(cache)
-    signed_fixture = {item.id: ("trixie-security", True) for item in cache.file_list if not item.not_source}
-    result = {}
-    observe = candidate_monitor(apt_pkg, cache, policy, signed_fixture, result)
-    for name in packages:
-        package = cache[name]
-        observe(package, package.current_ver, policy.get_candidate_ver(package))
+
+    def verified_fixture(_, cache, allowed):
+        assert allowed == {"trixie-security"}
+        return {item.id: ("trixie-security", True) for item in cache.file_list if not item.not_source}, []
+
+    def local_worker(name, options, timeout):
+        assert name == "apt" and options["monitor_policy"] is True and "source_matches" not in options
+        return debian_apt.read_apt_snapshot(apt_pkg, options["codenames"], {}, details=True,
+                                           official_only=False, source_matches=False, monitor_policy=True)
+
+    config = {"host_id": "pilot-01", "environment": "sandbox", "apt_codenames": ["trixie-security"],
+              "apt_success": None, "reboot_marker": None, "filesystems": {}, "backup": {}, "docker": {}}
+    options = fleet.options_for({"sample_seconds": 0, "system": False, "services": {}, "interfaces": {},
+                                 "exports": {}, "legacy_apt_view": True, "installed_packages": False,
+                                 "monitoring": {"services": {}, "timers": {}, "mounts": {}}})
+    with patch.object(debian_apt, "verify_package_files", verified_fixture), patch.object(collectors, "run_worker", local_worker):
+        report = fleet.collect_v2(config, options)
+    assert local_version.encode() not in encode(report), "private APT version leaked into the report"
+    assert report["inventory"]["packages"]["status"] == "not_configured"
+    legacy = {row["package"]: row for row in report["legacy"]["apt"]["packages"]}
+    assert legacy["fixture-local"]["installed"] is None and legacy["fixture-local"]["candidate"] == "2.0"
+    result = report["monitoring"]["apt"]
+    assert result["status"] == "partial" and result["omitted"] == 1
     for row in result["candidates"]:
         validate(row, APT_POLICY_ROW)
-        assert row["priority"] == 500
+        assert row["installed"] == "1.0" and row["priority"] == 500
     expected = {"fixture-ok": "solvable", "fixture-blocked": "blocked"}
     actual = {row["package"]: row["plan"] for row in result["candidates"]}
     assert actual == expected, actual
 '''
         result = subprocess.run(["/usr/bin/python3", "-B", "-c", body], capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_inventory_and_package_security_cli_each_emit_one_json_document(self):
+        collected = now()
+        report = fixture(collected)
+        report["inventory"]["packages"].update(status="ok", observed_at=collected, count=1, entries=[
+            {"package": "fixture-local", "arch": "amd64", "installed": "1.0"},
+        ])
+        config = profile(monitoring={})
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = root / "receiver.json"
+            atomic_write(settings, encode(config))
+            state = root / "history"
+            with fleet_receiver.database(state) as db:
+                fleet_receiver.store(db, report, config, timestamp(collected))
+            for action, field in (("inventory", "inventory"), ("package-security", "analysis")):
+                with self.subTest(action=action):
+                    result = subprocess.run(
+                        ["/usr/bin/python3", "-B", "-m", "mocu_sysdata.fleet_receiver",
+                         "--config", str(settings), "--state", str(state), action, "--host", report["host_id"]],
+                        capture_output=True, timeout=15, cwd=SOURCE_DIR,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+                    self.assertEqual(len(result.stdout.splitlines()), 1)
+                    result = decode(result.stdout)
+                    self.assertEqual(set(result), {"host_id", "report_id", "collected_at", field})
+                    for field_name in ("host_id", "report_id", "collected_at"):
+                        self.assertEqual(result[field_name], report[field_name])
+                    if action == "inventory":
+                        self.assertEqual(result[field], report["inventory"])
+                    else:
+                        self.assertEqual(result[field]["package_count"], 1)
+                        self.assertEqual(result[field]["status"], "not_available")
 
     def test_replay_survives_history_budget_and_sandbox_is_silent_by_default(self):
         config = profile(monitoring={})
@@ -327,6 +405,47 @@ with TemporaryDirectory(prefix="mocu-apt-test-") as directory:
             (TIME + timedelta(minutes=15), "new", dict.fromkeys(SYSTEM_COUNTERS, 0))], SYSTEM_COUNTERS)
         self.assertTrue(boot["counter_reset"])
         self.assertIsNone(boot["oom_kills_delta"])
+
+    def test_monitoring_windows_account_for_current_sample_reset_and_gap(self):
+        boot = "00112233-4455-6677-8899-aabbccddeeff"
+        minute = 60
+        period = 15 * minute
+        limit = 96
+        history = [
+            {"at": stamp((index - limit) * period), "cpu_bp": 300, "uptime": index * period, "boot": boot,
+             "interfaces": {"uplink": [index, index]}, "ifindexes": {"uplink": 3},
+             "system_counters": dict.fromkeys(SYSTEM_COUNTERS, index),
+             "interface_counters": {"uplink": dict.fromkeys(INTERFACE_COUNTERS, index)}}
+            for index in range(limit)
+        ]
+        for condition, stored, current, expected in (
+            ("full", history, limit, (limit, (limit - 1) * period, False, limit - 1)),
+            ("reset", history, 0, (1, None, True, None)),
+            ("gap", history[:-3], limit, (1, None, None, None)),
+        ):
+            with (
+                self.subTest(condition=condition),
+                tempfile.TemporaryDirectory() as temp,
+                patch.object(sampling, "current_boot", return_value=boot),
+                patch.object(sampling, "interface_indexes", return_value={"uplink": 3}),
+                patch.object(sampling, "bonds", return_value={}),
+                patch.object(sampling, "now", return_value=AT),
+                patch.object(monitoring, "now", return_value=AT),
+            ):
+                atomic_write(Path(temp) / "samples.json", encode(stored))
+                system = record("system", "system", "ok", "kernel", values=dict.fromkeys(SYSTEM_COUNTERS, current))
+                interface = record("interfaces", "uplink", "ok", "kernel",
+                                   values={**dict.fromkeys(INTERFACE_COUNTERS, current), "carrier": True})
+                cpu, net = sampling.monitoring_windows(Path(temp), TIME, [system], [interface], {"uplink": "lo"})
+                report = fixture()
+                report["monitoring"].update(system=cpu, interfaces=net)
+                validate_report(report)
+                for observed, keys in ((cpu, SYSTEM_COUNTERS), (net[0], INTERFACE_COUNTERS)):
+                    self.assertEqual(
+                        (observed["samples"], observed["window_seconds"], observed["counter_reset"]), expected[:3],
+                    )
+                    for key in keys:
+                        self.assertEqual(observed[f"{key}_delta"], expected[3])
 
 
 if __name__ == "__main__":
