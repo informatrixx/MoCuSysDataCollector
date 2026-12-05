@@ -2,6 +2,8 @@
 
 Die optionale Flottenüberwachung verbindet native v3-Messwerte mit zustandsbasierten Vorfällen im Empfänger. [Audit, Sandbox-Installation und Abnahme](docs/fleet-systemueberwachung.md)
 
+Der [v3-Pilot für Debian-Hosts mit Docker](docs/fleet-pilot-v3.md) beschreibt Datenfreigabe, tägliche Betriebsberichte, Inventarversand und Abnahme.
+
 Der Collector sammelt lokal freigegebene Debian-Betriebsdaten und liefert sie als JSON-Anhang einer Statusmail. Der Anhang enthält beobachtete Werte, UTC-Zeitstempel und technische Erfassungszustände. Die Bewertung übernimmt der weiterverarbeitende Agent.
 
 Der optional zuschaltbare [Flottenmodus v2](docs/fleet-v2.md) ergänzt Messfenster, sichere Betriebsexporte sowie einen getrennten signierenden Transport und einen Empfänger mit Historie. Der [Umsetzungsstand von Issue #1](docs/issue-1-status.md) dokumentiert implementierte Schnittstellen und offene Pilotprüfungen.

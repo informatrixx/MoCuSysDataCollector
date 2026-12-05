@@ -1,5 +1,7 @@
 # Flottenüberwachung
 
+Für einen neuen produktionsnahen Sandbox-Aufbau mit getrennten Inventar-Snapshots gilt das [v3-Pilotprofil](fleet-pilot-v3.md).
+
 ## Checkout-Audit vor der Erweiterung
 
 | Bereich | Schema | Produzent und Host-Konfiguration | Bestehende Prüfung | Auswertung und Soll für P0/P1 |
