@@ -285,8 +285,20 @@ def validate_report(report):
         rows = packages["entries"]
         if packages["count"] != len(rows) or len({(row["package"], row["arch"]) for row in rows}) != len(rows):
             raise ValueError("package_inventory_count")
-        if packages["status"] == "ok" and packages["observed_at"] is None or (
-            packages["status"] == "not_configured" and (rows or packages["observed_at"] is not None)
+        coverage = packages.get("coverage")
+        if coverage is not None:
+            installed, suppressed = coverage["installed"], coverage["suppressed"]
+            status = packages["status"]
+            valid_counts = (
+                installed is None and suppressed is None and not rows and status == "not_available"
+                or installed is not None and suppressed is not None and installed == len(rows) + suppressed
+                and status == ("partial" if suppressed else "ok")
+            )
+            if not valid_counts or packages["observed_at"] is None or any(not public_package(row) for row in rows):
+                raise ValueError("package_inventory_policy")
+        elif packages["status"] not in ("ok", "not_configured") or (
+            packages["status"] == "ok" and packages["observed_at"] is None
+            or packages["status"] == "not_configured" and (rows or packages["observed_at"] is not None)
         ):
             raise ValueError("package_inventory_status")
         snapshot = report["inventory"]["docker"]["snapshot"]
@@ -301,3 +313,12 @@ def validate_report(report):
                     mount["parent_alias"] is not None and mount["parent_alias"] not in aliases for mount in mounts
                 ):
                     raise ValueError("mount_inventory_alias")
+
+
+def public_package(row):
+    origin = row.get("public_origin")
+    return bool(row.get("source_package") and row.get("source_version") and (
+        origin == "debian" and row.get("archive_source_match") is True and row.get("archive_suites")
+        or origin == "nodesource" and row["package"] == row["source_package"] == "nodejs"
+        and row.get("archive_source_match") is False and "archive_suites" not in row
+    ))

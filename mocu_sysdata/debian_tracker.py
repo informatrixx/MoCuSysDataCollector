@@ -113,7 +113,7 @@ def source_entries(stream, deadline):
 
 def inventory_rows(report):
     inventory = report.get("inventory", {}).get("packages", {})
-    return inventory.get("entries", []) if inventory.get("status") == "ok" else []
+    return inventory.get("entries", []) if inventory.get("status") in ("ok", "partial") else []
 
 
 def release_of(report):
@@ -247,10 +247,15 @@ def evaluate(report, tracker, *, offset=0, group_fixes=False):
     """Match only signed-archive source tuples. Coverage gaps remain explicit."""
     release = release_of(report)
     packages = inventory_rows(report)
+    reported_coverage = report.get("inventory", {}).get("packages", {}).get("coverage")
+    suppressed = (reported_coverage or {}).get("suppressed")
+    total_packages = len(packages) + (suppressed or 0)
     counts = dict.fromkeys(
         ("matched_source", "no_tracker_entry", "unverified_origin", "unknown_source", "separate_backports",
          "other_debian_release"), 0,
     )
+    if reported_coverage is not None:
+        counts["withheld_by_policy"] = suppressed
     candidates = {}
     known = set() if tracker is None else tracker["coverage"].get(release, set())
     scoped = set() if tracker is None else tracker["scope"].get(release, set())
@@ -298,11 +303,11 @@ def evaluate(report, tracker, *, offset=0, group_fixes=False):
     rank = {"high": 0, "medium": 1, "low": 2, "unimportant": 4}
     result.sort(key=lambda row: (rank.get(row["urgency"], 3), row["status"] != "fix_listed", row["source_package"],
                                  row["cve"]))
-    complete = counts["matched_source"] + counts["no_tracker_entry"] == len(packages) and totals["undetermined"] == 0
+    complete = counts["matched_source"] + counts["no_tracker_entry"] == total_packages and totals["undetermined"] == 0
     result_document = {
         "status": "not_available" if unavailable else "ok" if complete else "partial",
         "release": release, "tracker_published_at": tracker["published_at"] if tracker else None,
-        "package_count": len(packages), "coverage": counts, "findings": result[offset:offset + MAX_RESULTS],
+        "package_count": total_packages, "coverage": counts, "findings": result[offset:offset + MAX_RESULTS],
         "counts": totals, "findings_offset": offset, "omitted_findings": max(0, len(result) - offset - MAX_RESULTS),
         "version_backend": compare_source,
     }
