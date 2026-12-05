@@ -11,6 +11,7 @@
     }
   },
   "monitoring": {
+    "cron": {},
     "services": {
       "time": { "unit": "systemd-timesyncd.service", "socket": null },
       "worker": { "unit": "example-worker.service", "socket": "example-worker.socket" }

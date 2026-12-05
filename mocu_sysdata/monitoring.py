@@ -19,8 +19,12 @@ UTC = timezone.utc
 
 
 def profile_for(profile):
-    fields(profile, ("services", "timers", "mounts"))
-    for group in profile.values():
+    if not isinstance(profile, dict):
+        raise ValueError("monitoring_type")
+    profile = {"cron": {}, **profile}
+    fields(profile, ("services", "timers", "mounts", "cron"))
+    for name in ("services", "timers", "mounts"):
+        group = profile[name]
         if not isinstance(group, dict) or len(group) > MAX_CHECKS or any(not matches(alias, ALIAS) for alias in group):
             raise ValueError("monitoring_aliases")
     for spec in profile["services"].values():
@@ -40,6 +44,9 @@ def profile_for(profile):
         path_value(spec["path"])
         if spec["filesystem"] is not None and spec["filesystem"] not in FILESYSTEMS:
             raise ValueError("monitoring_mount")
+    from .cron import sources_for
+
+    sources_for(profile["cron"])
     return profile
 
 
@@ -254,10 +261,19 @@ def collect(profile, apt, sample_state, instant, system, interfaces, interface_n
     from .sampling import monitoring_windows
 
     observed = {}
-    for group, specs in profile.items():
+    for group in ("services", "timers", "mounts"):
+        specs = profile[group]
         try:
             observed[group] = run_worker("monitor_" + group, specs, 28) if specs else []
         except (OSError, ValueError, subprocess.SubprocessError):
             observed[group] = [observation(alias, "error", KEYS[group]) for alias in specs]
+    cron = profile.get("cron", {})
+    if cron:
+        from .cron import unavailable
+
+        try:
+            observed["cron"] = run_worker("monitor_cron", cron, 12)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            observed["cron"] = [unavailable(alias, spec["kind"], "error") for alias, spec in sorted(cron.items())]
     system_window, interface_windows = monitoring_windows(sample_state, instant, system, interfaces, interface_names)
     return {"version": 1, **observed, "system": system_window, "interfaces": interface_windows, "apt": apt}

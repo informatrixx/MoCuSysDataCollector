@@ -43,7 +43,7 @@ def options_for(options):
         raise ValueError("multiple_apt_views")
     if options["monitoring"] is not None:
         from .monitoring import profile_for
-        profile_for(options["monitoring"])
+        options["monitoring"] = profile_for(options["monitoring"])
     for key in ("interfaces", "services", "exports"):
         if not isinstance(options[key], dict):
             raise ValueError("mapping")

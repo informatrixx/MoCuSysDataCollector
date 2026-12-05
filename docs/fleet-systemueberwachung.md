@@ -9,6 +9,7 @@
 | APT und Paketliste | APT-Indizes, v3-Pakete und Quellpaketdaten | Signierte Hashprüfung, isolierte Debian-Sicht oder freigegebene lokale APT-Sicht, optionaler Erfolgsmarker | Archivablauf, falsche Herkunft, Tracker-Versionen | Belegter Host-Kandidat mit Architektur und Quellversion, Hold und Zulässigkeit des simulierten APT-Plans, gruppierte Fixes |
 | CPU, RAM und Swap | `system` mit begrenzten CPU-Fenstern | Native Kernelwerte und lokaler 96-Punkte-Ringpuffer | PSI und Stichprobenabdeckung | Boot lokal erkennen, Fenster und Zählerdifferenzen explizit übertragen |
 | Dienste und Timer | Gemeinsames `services`-Modul mit Aktivstatus und Triggern | Einzelne D-Bus-Abfragen, Alias und erwarteter Aktivstatus | Fehlende Eigenschaften und Sollwert | Freigegebene Unit-Properties, Betriebsarten, Timerjob und letzter belegter Erfolg |
+| Cron | Optionales `monitoring.cron` im v3-Bericht | Freigegebene Systemdateien und Projektionen einzelner Benutzerkonten | Zeitpläne, Zugriffsschutz, Grenzen und Ausschluss von Rohinhalten | Deklarierte Zeitpläne je Quellenalias für die Auswertung |
 | Dateisysteme | `disk`, verfügbare Bytes und Inodes | Exakte freigegebene lokale Mountpunkte, `statvfs` | Fehlende Quelle und Kapazitätsregeln | Pflichtmount, Dateisystemtyp, Read-only, getrennte Inode-Regel und robuste Trendbasis |
 | Interfaces und Netz | `interfaces`, `network_checks` | Freigegebene Interface-Aliase, separater TCP-/DNS-Exporter | Ziel-Allowlist, keine Adressen im Export | Deltas für alle Interface-Zähler, Reset und Ausfall trotz Link, explizite Erwartungen |
 | Backup und Storage | `backups`, `hardware`, `storage_categories` | Strikte Exporte und optionale RAID-/Sensorwerte | Exportalter, Backupfehler und Quoten | P2-Produzenten je Rolle. Native P1-Dateisysteme messen die Kapazität separat. |
@@ -26,6 +27,26 @@ Der optionale Block `monitoring` im [v3-Schema](report-v3.schema.json) hat die e
 - Netzprüfungen lesen je freigegebenem Alias DNS, TCP, die IPv4-/IPv6-Standardroute der Haupttabelle oder Uhrsynchronisation. Der Bericht enthält boolesche Ergebnisse und bei ausgewählten Prüfungen die Dauer. Der Empfänger führt DNS-Fehler der freigegebenen Checks in einem Vorfall zusammen. Externe Erreichbarkeit erfordert weiterhin einen separat freigegebenen Messpunkt. [Beispiel für Netzprüfungen](../examples/fleet.network-checks.json)
 - Die isolierte Einstellung `debian_archive_view` prüft signierte Debian-Archive. Für den effektiven Host-Kandidaten ist bewusst `legacy_apt_view` erforderlich. Diese Einstellung liest die freigegebene lokale APT-Konfiguration. Der Betreiber prüft vor der Freigabe auch lesbare Konfigurationsdateien auf Inline-Zugangsdaten. Die mitgelieferten Sandboxprofile verwenden die isolierte Sicht. Der Erfolgsmarker `apt_success` enthält `{"schema_version":1,"updated_at":"…"}` und wird durch den genehmigten externen Updatejob nach Erfolg geschrieben. Der Collector löst keinen Refresh aus.
 - Der Empfänger ordnet nach Debian-Release, Quellpaket und Quellversion zu. Ein bestätigter Kandidat benötigt frische signierte Indizes, passende Paketversion und Architektur, belegte Herkunft und einen im Speicher überprüften APT-Plan. Kandidaten werden von libapt inklusive effektiver Priorität gelesen. Bei maximal 64 Simulationen pro Bericht bleiben weitere Pläne unbekannt. Hold, blockierte Abhängigkeiten, vorgesehene Entfernungen und fehlende Herkunft erscheinen separat. Die Auswertung nutzt `python3-apt` oder als Fallback `dpkg --compare-versions`. Eine Fixversion bescheinigt keinen geladenen Dienststand. Der Kernelvergleich stellt geladene und installierte Version der gleichen Variante gegenüber. [Debian-Paketversionen](https://www.debian.org/doc/debian-policy/ch-controlfields.html#version) · [Debian Security Tracker](https://security-tracker.debian.org/tracker/)
+
+### Cron-Quellen freigeben
+
+`monitoring.cron` ist standardmäßig leer. Ein Eintrag ordnet einen neutralen Quellenalias der System-Crontab, genau einer Datei unter `/etc/cron.d` oder einem Benutzerexport zu. Pro Quelle meldet der Collector Erfassungszeit, Status und bis zu 64 deklarierte Zeitpläne. Er normalisiert kalendarische Makros auf fünf Felder und gibt `@reboot` als eigenes Format aus. Abgeschnittene oder nicht unterstützte Einträge haben getrennte Zähler. Die Felder enthalten lokale Cron-Ausdrücke. Die Ausführung eines Jobs und sein Erfolg benötigen eigene Belege. [Debian crontab(5)](https://manpages.debian.org/trixie/cron/crontab.5.en.html)
+
+```json
+{
+  "base-jobs": {"kind": "system"},
+  "maintenance": {"kind": "system_file", "name": "example-maintenance"},
+  "application": {"kind": "user_export", "uid": 1001}
+}
+```
+
+Kommandos, Benutzernamen, Kommentare, Umgebungswerte, Pfade und Daten nach `%` bleiben lokal. Der Collector liest ausschließlich die konfigurierten Dateien. Die Benutzer-Spool bleibt für ihn gesperrt. `cron.hourly`, `cron.daily` und weitere `run-parts`-Verzeichnisse gehören zur Erhebung nur insoweit, als ein freigegebener Crontab-Eintrag den Aufruf plant. Eine Cron-Daemonprüfung kann über das normale Dienstprofil freigegeben werden.
+
+Für den Benutzerexport legt der Betreiber das Exportverzeichnis `/run/mocu-sysdata-collector/cron` root-verwaltet an. Darunter erhält das jeweilige Konto ein eigenes Verzeichnis pro Alias mit Modus 2750 und der Lesergruppe des Collectors. Das Konto führt die folgende CLI im Installationsverzeichnis aus. Sie projiziert das Ergebnis von `crontab -l` für das eigene Konto atomar. Ein fehlgeschlagener Abruf erscheint als Datenlücke. Die Auswertung listet die Zeitpläne in `hosts[].cron`.
+
+```bash
+/usr/bin/python3 -B -m mocu_sysdata.cron publish-user application
+```
 
 ## Sandbox-Installation und Abnahme
 
@@ -61,6 +82,8 @@ Ein späterer Bericht mit fehlendem Timerwert aktualisiert den Hostempfang, läs
 Zwei transiente systemd-Timer starteten je einen Collector-Lauf auf Debian 13. Beide Berichte gingen über einen lokalen Mailersatz an den Empfänger. Er las mit gesperrten Unix-Sockets die binären Anhänge und behielt seinen Schlüssel zwischen den Läufen. Dieselbe Berichts-ID wurde dedupliziert, manipulierte Anhänge wurden abgewiesen. Der beobachtete Timer hatte ausgelöst und sein synthetischer Job war fehlgeschlagen. Die erste Auswertung öffnete den Vorfall, der unveränderte Folgelauf blieb stumm. Ein Connector-Ausfall erzeugte einen einzelnen Empfänger-Vorfall.
 
 Fixtures prüfen unter anderem erfolgreichen inaktiven Oneshot, gesunden Socket, fehlenden Pflichtmount, volle Inodes bei freien Bytes, DNS-Fehler bei bestehendem Link, Counter-Reset, Tracker-Ausfall und belegte Auflösung. Der native APT-Lauf verifizierte vorhandene signierte Indexdaten. Die libapt-Fixture prüfte einen lösbaren und einen abhängigkeitenbedingt blockierten Kandidaten. Der Vergleich unterscheidet veralteten Index, Hold, andere Herkunft und bereits installiertes Update.
+
+Für Cron verwendeten die geplanten Läufe eine synthetische Crontab mit Testgeheimnissen und gesperrter Benutzer-Spool. Lediglich der erwartete Zeitplan erschien im Bericht und beim Empfänger. Eine lokale Leseprobe erfasste vier Zeitpläne der System-Crontab des Debian-Testhosts.
 
 Die beiden Sandbox-Läufe verwendeten verkürzte Zeitabstände. Die Abnahme über die echte Mailroute, den geplanten Bix-Lauf und produktive Hostprofile steht aus.
 

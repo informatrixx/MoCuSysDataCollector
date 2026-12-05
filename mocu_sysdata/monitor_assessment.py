@@ -553,6 +553,13 @@ def monitor(db, config, instant, tracker):
                   "offline": offline, "maintenance": maintenance, "modules": {}, "checks": {}}
         if report:
             status["modules"], status["checks"] = module_status(report, profile, instant, latest_good)
+            if "cron" in report.get("monitoring", {}):
+                status["cron"] = []
+                for row in report["monitoring"]["cron"]:
+                    stale = row["observed_at"] and (
+                        not latest_good or elapsed(row["observed_at"], instant, MAX_EXPORT_AGE)
+                    )
+                    status["cron"].append({**row, "status": "stale" if stale else row["status"]})
         if latest_good:
             native_checks(add, report, reports[1:], profile, instant, maintenance)
             ancillary_checks(add, report, profile, instant)

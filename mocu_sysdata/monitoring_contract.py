@@ -4,6 +4,8 @@ from .fleet_contract import ALIAS_RULE, BOOL, COUNT, STAMP, SYSTEM_STATES, array
 
 MAX_CHECKS = 16
 MAX_APT_ROWS = 160
+MAX_CRON_SCHEDULES = 64
+MAX_CRON_EXPRESSION = 128
 UNIT_STATES = ("loaded", "not_found", "masked", "bad_setting", "error", "stub", "merged")
 UNIT_FILE_STATES = ("enabled", "enabled_runtime", "disabled", "static", "masked", "masked_runtime", "indirect",
                     "generated", "transient", "linked", "linked_runtime", "alias", "bad")
@@ -44,7 +46,16 @@ APT_POLICY_ROW = obj(
     candidate_suites=array(ALIAS_RULE, 16), held=BOOL,
     priority=nullable(integer(1000000, -1000000)), plan=enum("unknown", "solvable", "blocked", "removals"),
 )
+CRON_SCHEDULES = {
+    "schedules": array(string(r"^(?:@reboot|[0-9*/,-]+(?: [0-9*/,-]+){4})$", MAX_CRON_EXPRESSION), MAX_CRON_SCHEDULES),
+    "omitted": COUNT, "unsupported": COUNT,
+}
+CRON_EXPORT = obj(schema_version=enum(1), observed_at=STAMP, read_state=enum("read", "unavailable"), **CRON_SCHEDULES)
+CRON_SOURCE = obj(alias=ALIAS_RULE, source=enum("system", "system_file", "user_export"),
+                  status=enum("ok", "partial", "stale", "not_available", "error"),
+                  observed_at=nullable(STAMP), **CRON_SCHEDULES)
 MONITORING = obj(version=enum(1), services=array(UNIT, MAX_CHECKS), timers=array(TIMER, MAX_CHECKS),
                  mounts=array(MOUNT, MAX_CHECKS), interfaces=array(INTERFACE, MAX_CHECKS), system=nullable(SYSTEM),
                  apt=obj(status=enum("not_configured", "ok", "partial", "not_available"),
                          omitted=COUNT, candidates=array(APT_POLICY_ROW, MAX_APT_ROWS)))
+MONITORING["properties"]["cron"] = array(CRON_SOURCE, MAX_CHECKS)

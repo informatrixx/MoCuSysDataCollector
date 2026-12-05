@@ -261,6 +261,23 @@ def validate_report(report):
                     if value is not None and (key.endswith("_at") or key == "active_since") and key != "next_trigger_at"
                 ):
                     raise ValueError("monitoring_timestamp")
+            if "cron" in monitoring:
+                from .cron import validate_schedules
+
+                cron = monitoring["cron"]
+                if len({row["alias"] for row in cron}) != len(cron):
+                    raise ValueError("cron_duplicate")
+                for row in cron:
+                    validate_schedules(row)
+                    at = row["observed_at"]
+                    partial = bool(row["omitted"] or row["unsupported"])
+                    if row["status"] in ("error", "not_available"):
+                        if at is not None or partial or row["schedules"]:
+                            raise ValueError("cron_status")
+                    elif at is None or timestamp(at) > collected + timedelta(minutes=5) or (
+                        row["status"] != "stale" and (row["status"] == "partial") != partial
+                    ):
+                        raise ValueError("cron_status")
             candidates = monitoring["apt"]["candidates"]
             if len({(row["package"], row["arch"]) for row in candidates}) != len(candidates):
                 raise ValueError("candidate_duplicate")

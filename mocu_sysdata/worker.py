@@ -9,7 +9,7 @@ from .contracts import MAX_INPUT, decode, encode
 def main():
     if len(sys.argv) != 2 or sys.argv[1] not in (
         "apt", "disk", "system", "interfaces", "disk_v2", "services", "clock", "package_inventory",
-        "monitor_services", "monitor_timers", "monitor_mounts",
+        "monitor_services", "monitor_timers", "monitor_mounts", "monitor_cron",
     ):
         return 2
     output = os.dup(1)
@@ -34,6 +34,10 @@ def main():
             elif source == "package_inventory":
                 from .fleet_inventory import read_packages
                 data = read_packages()
+            elif source == "monitor_cron":
+                from .cron import read_sources
+
+                data = read_sources(options)
             elif source.startswith("monitor_"):
                 from . import monitoring
 

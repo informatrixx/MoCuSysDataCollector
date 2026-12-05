@@ -79,7 +79,10 @@ def exercise(root):
             mounts={"system": {"path": "/", "filesystem": None},
                     "missing": {"path": str(root / "missing-mount"), "filesystem": "ext4"}},
             timers={"job": {"unit": job + ".timer", "job": job + ".service", "success": None}},
+            cron={"cron-pilot": {"kind": "system"}},
         )
+        atomic_write(root / "fixture.crontab", b"CRON_CANARY=synthetic-secret\n"
+                     b"15 3 * * Mon synthetic-user /private/fixture-command%synthetic-input\n", mode=0o644)
         atomic_write(root / "base.json", encode(base), mode=0o644)
         atomic_write(root / "options.json", encode(opts), mode=0o644)
         config = decode((PROJECT / "examples/fleet.monitoring.receiver.json").read_bytes())
@@ -104,7 +107,9 @@ def exercise(root):
                      str(root / "options.json"), str(root / "base.json"), str(output / "samples"), str(path),
                      properties=("User=nobody", f"WorkingDirectory={PROJECT}", "ProtectSystem=strict",
                                  f"ReadWritePaths={output}", "RestrictAddressFamilies=AF_UNIX",
-                                 "InaccessiblePaths=/etc/apt -/run/docker.sock", "PrivateTmp=yes", "NoNewPrivileges=yes"))
+                                 "InaccessiblePaths=/etc/apt -/run/docker.sock -/var/spool/cron",
+                                 f"BindReadOnlyPaths={root / 'fixture.crontab'}:/etc/crontab",
+                                 "PrivateTmp=yes", "NoNewPrivileges=yes"))
         transport = {"host_id": "pilot-01", "sender": host["sender"], "recipient": config["recipient"],
                      "signer": signing_key, "encryption_key": recipient, "gpg_home": str(sender)}
         steps = ("ingest", "--config", str(root / "receiver.json"), "--state", str(root / "history"),
@@ -115,10 +120,15 @@ def exercise(root):
             while not path.is_file() and time.monotonic() < deadline:
                 time.sleep(0.25)
             assert path.is_file(), f"scheduled_report_missing_{index}"
-            report = decode(path.read_bytes())
+            raw_report = path.read_bytes()
+            report = decode(raw_report)
             validate_report(report)
             assert report["environment"] == "sandbox" and report["inventory"]["packages"]["count"] > 0
             observations = report["monitoring"]
+            cron, = observations["cron"]
+            assert cron["status"] == "ok" and cron["schedules"] == ["15 3 * * 1"]
+            assert all(value not in raw_report for value in (b"CRON_CANARY", b"synthetic-secret", b"synthetic-user",
+                                                             b"/private/", b"synthetic-input"))
             timer, = observations["timers"]
             assert timer["last_trigger_at"] and timer["job_result"] == "exit_code" and timer["last_success_at"] is None, timer
             assert next(row for row in observations["mounts"] if row["alias"] == "missing")["present"] is False
@@ -141,6 +151,7 @@ def exercise(root):
             assert receive("--route-result", "ok", "route-status") == b"route_evidence_recorded\n"
             status = decode(receive("monitor"))
             assert status["hosts"][0]["last_valid_report_at"] == report["collected_at"]
+            assert status["hosts"][0]["cron"] == [cron]
             events = {entry["code"] for entry in status["events"]}
             if index == 1:
                 assert {"timer_failure", "mount_missing", "tracker_gap"} <= events, events
