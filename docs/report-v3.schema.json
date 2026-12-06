@@ -2406,6 +2406,11 @@
                   ]
                 },
                 "maxItems": 4096
+              },
+              "sbom_omitted": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100000
               }
             },
             "required": [

@@ -140,7 +140,8 @@ def image_findings(report, sources):
         indices[ecosystem] = (set(map(tuple, data["scope"])), set(map(tuple, data["unresolved"])), matches_by_package)
     for runtime in report.get("running_images", {}).get("entries", []):
         build = builds.get((runtime["digest"], runtime["arch"]))
-        unresolved, findings, omitted = 0, [], 0
+        withheld = build.get("sbom_omitted") if build is not None else None
+        unresolved, findings, omitted = withheld or 0, [], 0
         for item in build["components"] if build else ():
             index = indices.get(item["ecosystem"])
             key = (item["name"], item["version"])
@@ -152,7 +153,8 @@ def image_findings(report, sources):
                         findings.append({**item, **finding})
                     else:
                         omitted += 1
-        yield {**runtime, "sbom_status": "available" if build and build["components"] else "unavailable",
+        yield {**runtime, "sbom_status": ("partial" if withheld else "available") if build and build["components"] else "unavailable",
+               "sbom_omitted": withheld,
                "unresolved_components": unresolved, "findings": findings, "omitted_findings": omitted}
 
 

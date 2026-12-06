@@ -42,6 +42,18 @@ def osv_projection(ecosystem, requested, *advisories):
 
 
 class SecuritySurfaceTests(unittest.TestCase):
+    def test_partial_public_sbom_retains_components_outside_supported_ecosystems(self):
+        image = {"digest": DIGEST, "arch": "amd64", "components": [
+            {"ecosystem": "Go", "name": "example.org/tool", "version": "v1.2.3"},
+        ], "sbom_omitted": 207}
+        report = {"software_builds": {"entries": [image]}, "running_images": {"entries": [RUNTIME_IMAGE]}}
+        result, = security_assessment.image_findings(report, {"Go": {
+            "scope": [["example.org/tool", "v1.2.3"]], "matches": [], "unresolved": [],
+        }})
+        self.assertEqual(result["sbom_status"], "partial")
+        self.assertEqual(result["sbom_omitted"], 207)
+        self.assertEqual(result["unresolved_components"], 207)
+
     def test_host_metadata_has_no_names_paths_addresses_or_raw_arguments(self):
         examples = ' '.join(('-A DOCKER -d 192.0.2.2/32 ! -i dock0 -p tcp -m tcp --dport 2259',
                              '-m comment --comment', CANARY, '-j DNAT --to-destination 172.16.0.2:3306'))

@@ -95,10 +95,12 @@ def nat_rules(raw, family):
         # An unbracketed IPv6 destination without an explicit port ends in a number too.
         if family == "ipv6" and "--to-destination" in options and "]:" not in options["--to-destination"]:
             target = ""
+        match_set = {scope for idx, token in enumerate(tokens[:-2]) if token == "--match-set"
+                     for scope in tokens[idx + 2].split(",")}
         rows.append({"family": family, "protocol": proto, "port": int(port),
                      "target_port": int(target) if matches(target, r"[0-9]{1,5}") and 1 <= int(target) <= 65535 else None,
-                     "source_selector": any(key in tokens for key in ("-s", "--src-range", "--match-set")),
-                     "destination_selector": any(key in tokens for key in ("-d", "--dst-range")),
+                     "source_selector": "-s" in options or "--src-range" in options or "src" in match_set,
+                     "destination_selector": "-d" in options or "--dst-range" in options or "dst" in match_set,
                      "interface_selector": any(key in tokens for key in ("-i", "-o"))})
     return rows, omitted
 
