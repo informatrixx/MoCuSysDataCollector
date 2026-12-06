@@ -6,6 +6,7 @@
   "split_inventory": true,
   "docker_inventory": true,
   "docker_all_active": true,
+  "security_inventory": true,
   "nodesource_inventory": false,
   "interfaces": { "uplink": "eth0" },
   "services": {},

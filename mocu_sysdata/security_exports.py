@@ -1,8 +1,12 @@
 """Join protected runtime image bindings against a locally approved public catalog."""
 from datetime import timedelta
+import os
+import stat
+import sys
 from pathlib import Path
 
-from .contracts import decode, encode, protected_file, timestamp, validate
+from .contracts import SafeParser, decode, encode, protected_file, timestamp, validate
+from .mail import atomic_write
 from .surface_contract import BUILD, RUNTIME_BUILD
 from .fleet_contract import STAMP, array, enum, obj
 
@@ -28,7 +32,7 @@ def read_builds(docker, instant):
     builds = {(row["digest"], row["arch"]): row for row in approved}
     if len(bindings) != len(observed["entries"]) or len(builds) != len(approved):
         return unavailable, unavailable
-    if not docker or instant - timestamp(docker["observed_at"]) > timedelta(minutes=20):
+    if not docker or not timedelta(0) <= instant - timestamp(docker["observed_at"]) < timedelta(minutes=20):
         return unavailable, unavailable
     active = {row["alias"] for row in docker["containers"] if row["state"] == "populated_cgroup"}
     selected = []
@@ -45,3 +49,31 @@ def read_builds(docker, instant):
     if len(encode(assets)) > CATALOG_BYTES:
         assets = {**common, "entries": [], "status": "limit", "omitted": len(selected_keys) + omitted}
     return assets, {**common, "entries": selected}
+
+
+def main():
+    parser = SafeParser(prog="mocu-fleet-image-evidence")
+    parser.add_argument("action", choices=("publish-running",))
+    parser.parse_args()
+    try:
+        if os.geteuid() != 0:
+            raise ValueError("image_publisher_uid")
+        parent = LIVE.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
+            raise ValueError("image_publisher_directory")
+        raw = sys.stdin.buffer.read(CATALOG_BYTES + 1)
+        if len(raw) > CATALOG_BYTES:
+            raise ValueError("image_export_budget")
+        document = decode(raw)
+        validate(document, LIVE_EXPORT)
+        if len({row["alias"] for row in document["entries"]}) != len(document["entries"]):
+            raise ValueError("duplicate_image_alias")
+        atomic_write(LIVE, encode(document), mode=0o640)
+        return 0
+    except (OSError, ValueError, RecursionError):
+        print("image_export_unavailable", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

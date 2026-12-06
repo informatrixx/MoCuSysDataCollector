@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
-from mocu_sysdata.contracts import decode, encode
+from mocu_sysdata.contracts import decode, encode, now, timestamp
 from mocu_sysdata.fleet_transport import INVENTORY_ATTACHMENT
 from mocu_sysdata.mail import SUBJECT, atomic_write
 
@@ -79,7 +79,7 @@ def exercise(root):
     def bix(*args, data=None):
         return call(PYTHON, "-B", "-m", "mocu_sysdata.bix_receiver", "--keys", str(root / "bix-keys"), *args, data=data)
 
-    def install(name, template, command=None, writable=None, delay=None, probe=None):
+    def install(name, template, command=None, writable=None, delay=None, probe=None, bind=None):
         if template:
             source = (PROJECT / "systemd" / template).read_text()
             source = source.replace("User=mocu-sysdata", f"User={COLLECTOR.pw_name}")
@@ -97,6 +97,8 @@ def exercise(root):
             output.append(f"ReadWritePaths={writable}")
             if probe is not None:
                 output.append(f"ExecStartPre={probe}")
+            if bind is not None:
+                output.append(f"BindReadOnlyPaths={bind}")
             text = "\n".join(output) + "\n"
         else:
             text = f"[Timer]\nOnActiveSec={delay}s\nOnUnitInactiveSec=12s\nAccuracySec=100ms\n"
@@ -139,6 +141,7 @@ def exercise(root):
         atomic_write(root / "base.json", encode(base), mode=0o644)
         options = {"sample_seconds": 1, "system": True, "interfaces": {"loop": "lo"}, "services": {}, "exports": {},
                    "installed_packages": True, "debian_archive_view": True, "split_inventory": True,
+                   "security_inventory": True,
                    "monitoring": {"services": {}, "timers": {}, "mounts": {
                        "system": {"path": "/", "filesystem": None},
                        "readonly": {"path": str(readonly), "filesystem": "tmpfs"},
@@ -180,10 +183,21 @@ print("fixture_transport_files_denied")
         assert all(path.is_file() for path in probe_inputs)
         probe = " ".join((PYTHON, str(role_probe), *(str(path) for path in probe_inputs)))
         feedback = root / "feedback/inventory-refresh.json"
+        surface_dir = root / "fixture-surface"
+        surface_dir.mkdir()
+        atomic_write(surface_dir / "surface.json", encode({
+            "status": "complete", "scope": "host_network_namespace", "observed_count": 1,
+            "observed_at": now(), "ownership_status": "complete", "ipv4_forwarding": False, "ipv6_forwarding": False,
+            "listeners": [{"alias": "socket-fixture", "protocol": "tcp", "family": "ipv4", "port": 12345,
+                           "binding": "loopback", "ownership": "observed",
+                           "owners": [{"alias": "service-fixture", "container": None, "executable": "replaced",
+                                       "package": CANARY, "arch": "amd64"}]}],
+        }), mode=0o644)
         install(collect + ".service", "mocu-fleet-collect.service",
                 f"{PYTHON} -B -m mocu_sysdata.fleet collect --config {root}/base.json --options {root}/options.json "
                 f"--state {root}/state --output {outbox} --inventory-refresh {feedback} "
-                f"--transport-user {TRANSPORT.pw_name}", str(root / "spool"), probe=probe)
+                f"--transport-user {TRANSPORT.pw_name}", str(root / "spool"), probe=probe,
+                bind=f"{surface_dir}:/run/mocu-fleet-surface")
         install(transport + ".service", "mocu-fleet-transport.service",
                 f"{PYTHON} -B -m mocu_sysdata.fleet_transport --config {root}/transport.json "
                 f"--state {root}/queue-state/queue --report {outbox} --inventory-refresh {feedback} --send",
@@ -201,7 +215,6 @@ print("fixture_transport_files_denied")
         call("/usr/bin/systemctl", "stop", collect + ".timer", transport + ".timer")
         counts = {"operations": 0, "inventory": 0}
         from mocu_sysdata.fleet_receiver import config_for, database, timeline
-        from mocu_sysdata.contracts import now, timestamp
 
         state = root / "receiver-db"
         ingest = ("ingest", "--host", "pilot-01", "--config", str(root / "receiver.json"),
@@ -229,6 +242,14 @@ print("fixture_transport_files_denied")
             reports = timeline(db, "pilot-01", timestamp(now()), settings, 3)
         assert counts == {"operations": 2, "inventory": 1}, counts
         assert all(report["inventory_reference_status"] == "available" for report in reports)
+        assert all(report["surface"]["listeners"][0]["owners"][0]["package"] is None for report in reports)
+        assessment = decode(call(
+            PYTHON, "-B", "-m", "mocu_sysdata.fleet_receiver", "--config", str(root / "receiver.json"),
+            "--state", str(state), "--host", "pilot-01", "security",
+        ))
+        listener = assessment["hosts"][0]["surface"]["listeners"][0]
+        assert listener["binding"] == "loopback" and listener["external_reachability"] == "unknown"
+        assert listener["owners"][0]["affected_runtime"] == "unknown"
         assert all(report["inventory"]["packages"]["count"] > 0 for report in reports)
         assert all(report["monitoring"]["system"]["daily_coverage"] == "insufficient" for report in reports)
         assert reports[0]["delivery"]["inventory_id"] == reports[1]["delivery"]["inventory_id"]
