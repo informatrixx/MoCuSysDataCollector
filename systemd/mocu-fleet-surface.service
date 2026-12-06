@@ -1,0 +1,27 @@
+[Unit]
+Description=Read local socket diagnostics and forwarding flags for MoCu
+
+[Service]
+Type=oneshot
+User=root
+Group=mocu-fleet-report
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.surface_observer
+RuntimeDirectory=mocu-fleet-surface
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=25
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_NETLINK
+InaccessiblePaths=-/run/docker.sock -/var/lib/docker -/var/lib/containerd -/etc/apt -/var/spool/cron -/etc/mocu-sysdata-collector/smtp.password -/etc/mocu-sysdata-collector/v2-transport.passphrase -/var/lib/mocu-fleet-transport

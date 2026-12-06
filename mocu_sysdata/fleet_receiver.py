@@ -528,6 +528,8 @@ def resolve_snapshot(db, report, instant):
             snapshot = decode(found[0])
             if snapshot["environment"] == report["environment"] and snapshot["legacy"]["os"] == report["legacy"]["os"]:
                 report["inventory"]["packages"] = snapshot["inventory"]["packages"]
+                if "software_builds" in snapshot:
+                    report["software_builds"] = snapshot["software_builds"]
                 status = "available"
             else:
                 status = "mismatch"
@@ -555,7 +557,7 @@ def main():
     parser.add_argument("--offset", type=int)
     parser.add_argument("--route-result", choices=("ok", "error"))
     parser.add_argument("action", choices=("ingest", "assess", "inventory", "refresh-tracker", "package-security",
-                                          "monitor", "route-status"))
+                                          "monitor", "route-status", "security", "refresh-security-sources"))
     args = parser.parse_args()
     try:
         config = config_for(private_config(args.config))
@@ -583,6 +585,36 @@ def main():
                 else:
                     tracker = available_tracker(args.state, instant)
                     sys.stdout.buffer.write(encode(monitor(db, config, instant, tracker)) + b"\n")
+        elif args.action in ("security", "refresh-security-sources"):
+            from .security_assessment import assess_host, load_public, refresh_public
+
+            with database(args.state) as db:
+                bind_environment(db, config)
+                expire(db, instant, config["retention_days"])
+                reports = {host: latest_report(db, host, instant, settings) for host, settings in config["hosts"].items()
+                           if args.host is None or args.host == host}
+                if not reports:
+                    raise ValueError("host_selector")
+            if args.action == "security":
+                tracker = available_tracker(args.state, instant)
+                public = load_public(args.state, instant)
+                result = {"schema_version": 1, "assessed_at": debian_tracker.utc_date(instant),
+                          "hosts": [{"host_id": host, **assess_host(report, tracker, public, instant,
+                                      config["hosts"][host]["expected_interval_seconds"])}
+                                    for host, report in sorted(reports.items())]}
+            else:
+                result = refresh_public(args.state, reports.values(), instant)
+                scope = debian_tracker.scope_for(report for host, report in reports.items() if report and (
+                    instant - timestamp(report["collected_at"]) <= timedelta(
+                        seconds=config["hosts"][host]["expected_interval_seconds"])
+                ))
+                try:
+                    snapshot = debian_tracker.fetch_snapshot(scope, instant)
+                    debian_tracker.save_snapshot(args.state, snapshot)
+                    result["debian_tracker"] = "updated"
+                except (OSError, ValueError, EOFError, RecursionError, subprocess.SubprocessError):
+                    result["debian_tracker"] = "unavailable"
+            sys.stdout.buffer.write(encode(result) + b"\n")
         elif args.action == "refresh-tracker":
             from .monitor_assessment import state_put
             with database(args.state) as db:

@@ -192,11 +192,15 @@ def submit(message, config):
     if uid not in (0, os.geteuid()) or path.lstat().st_mode & 0o007:
         raise ValueError("smtp_profile_permissions")
     protected_file(path, uid, read=False)
+    environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+    credentials = os.environ.get("CREDENTIALS_DIRECTORY")
+    if credentials is not None:
+        environment["CREDENTIALS_DIRECTORY"] = path_value(credentials)
     result = subprocess.run(
         ["/usr/bin/msmtp", f"--file={path}", "--account=collector", "--tls=on", "--tls-certcheck=on",
          "--auth=on", "--domain=localhost", "--timeout=15", "--read-envelope-from", "--", config["recipient"]],
         input=message, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25,
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+        env=environment,
     )
     return result.returncode == 0
 
