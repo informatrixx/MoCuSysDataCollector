@@ -86,7 +86,7 @@ def refresh_requested(path, user, snapshot):
 
 def software_projection(report):
     data = report.get("software_builds")
-    return None if data is None else {key: data[key] for key in ("entries", "omitted", "status")}
+    return None if data is None else {key: data.get(key) for key in ("entries", "omitted", "status", "discovery")}
 
 
 def bundle_for(report, previous=None, *, force=False):
@@ -108,8 +108,12 @@ def bundle_for(report, previous=None, *, force=False):
                 from .inventory_contract import MAX_INVENTORY_REPORT
 
                 if len(encode(snapshot)) > MAX_INVENTORY_REPORT:
-                    snapshot["software_builds"] = {**builds, "status": "limit",
-                                                   "omitted": builds["omitted"] + len(builds["entries"]), "entries": []}
+                    omitted = builds["omitted"]
+                    if "discovery" in builds:
+                        omitted = builds["discovery"]["active_count"]
+                    elif omitted is not None:
+                        omitted += len(builds["entries"])
+                    snapshot["software_builds"] = {**builds, "status": "limit", "omitted": omitted, "entries": []}
         identifier, at = snapshot["report_id"], snapshot["collected_at"]
         validate_report(snapshot)
     operations = {**report, "inventory": {**report["inventory"], "packages": EMPTY_PACKAGES},

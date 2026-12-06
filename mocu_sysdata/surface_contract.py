@@ -1,6 +1,7 @@
 """Vocabulary for local socket and software identity observations."""
 from .contracts import ARCH, PACKAGE, VERSION
 from .fleet_contract import ALIAS_RULE, BOOL, STAMP, array, enum, integer, nullable, obj, string
+from .inventory_contract import DOCKER_COVERAGE_STATES, DOCKER_DISCOVERY, MAX_CONTAINERS
 
 MAX_LISTENERS = 512
 MAX_SURFACE_BYTES = 192 * 1024
@@ -22,15 +23,33 @@ SURFACE = obj(observed_at=nullable(STAMP),
               listeners=array(LISTENER, MAX_LISTENERS))
 BUILD_KEY = obj(digest=string(r"sha256:[a-f0-9]{64}", 71),
                 arch=string(ARCH, 24))
-COMPONENT = obj(ecosystem=enum("Debian", "npm", "PyPI", "Go", "crates.io", "Maven"),
-                name=string(r"[A-Za-z0-9@][A-Za-z0-9@._:/+\-]{0,191}", 192),
-                version=string(VERSION, 128))
+RELEASE_NUMBER = r"(?:0|[1-9][0-9]*)"
+PRERELEASE_ID = rf"(?:{RELEASE_NUMBER}|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
+SEMVER = (rf"{RELEASE_NUMBER}\.{RELEASE_NUMBER}\.{RELEASE_NUMBER}"
+          rf"(?:-{PRERELEASE_ID}(?:\.{PRERELEASE_ID})*)?"
+          r"(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?")
+PYPI_VERSION = (rf"(?:{RELEASE_NUMBER}!)?{RELEASE_NUMBER}(?:\.{RELEASE_NUMBER})*"
+                rf"(?:(?:a|b|rc){RELEASE_NUMBER})?(?:\.post{RELEASE_NUMBER})?(?:\.dev{RELEASE_NUMBER})?"
+                r"(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?")
+COMPONENT_VERSIONS = {
+    "Debian": VERSION, "npm": SEMVER, "PyPI": PYPI_VERSION,
+    "Go": rf"v?{SEMVER}", "crates.io": SEMVER, "Maven": r"[A-Za-z0-9][A-Za-z0-9._+\-]{0,127}",
+}
+COMPONENT = {"oneOf": [
+    obj(ecosystem=enum(ecosystem), name=string(r"[A-Za-z0-9@][A-Za-z0-9@._:/+\-]{0,191}", 192),
+        version=string(rf"^(?:{pattern})(?![\s\S])", 128))
+    for ecosystem, pattern in COMPONENT_VERSIONS.items()
+]}
 BUILD = obj(**BUILD_KEY["properties"], components=array(COMPONENT, 4096))
+DISCOVERY = obj(mode=DOCKER_DISCOVERY, status=enum(*DOCKER_COVERAGE_STATES, "scoped"),
+                active_count=nullable(integer(MAX_CONTAINERS)), observed_count=integer(MAX_CONTAINERS))
 BUILDS = obj(status=enum("observed", "partial", "unavailable", "limit"),
-             observed_at=nullable(STAMP), omitted=integer(), entries=array(BUILD, 128))
+             observed_at=nullable(STAMP), omitted=nullable(integer()), entries=array(BUILD, 128))
+BUILDS["properties"]["discovery"] = DISCOVERY
 RUNTIME_BUILD = obj(alias=ALIAS_RULE, **BUILD_KEY["properties"])
 IMAGE_EVIDENCE = obj(observed_at=nullable(STAMP), status=enum("observed", "partial", "unavailable"),
-                     omitted=integer(), entries=array(RUNTIME_BUILD, 128))
+                     omitted=nullable(integer()), entries=array(RUNTIME_BUILD, 128))
+IMAGE_EVIDENCE["properties"]["discovery"] = DISCOVERY
 
 
 def check_surface(surface, *, projected=False):

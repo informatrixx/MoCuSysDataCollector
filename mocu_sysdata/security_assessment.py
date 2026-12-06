@@ -14,9 +14,10 @@ from .mail import atomic_write
 KEV_URL = "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json"
 OSV_URL = "https://storage.googleapis.com/osv-vulnerabilities/{}/all.zip"
 OSV_FEEDS = {"npm": "npm", "PyPI": "PyPI", "Go": "Go", "crates.io": "crates.io", "Maven": "Maven", "Debian": "Debian"}
-ADVISORY = r"[A-Z][A-Z0-9-]{2,91}"
+ADVISORY = r"[A-Za-z0-9][A-Za-z0-9:_.-]{2,91}"
 FEED_AGE = timedelta(hours=48)
 MAX_PROJECTION = 8 * 1024 * 1024
+PROJECTION_VERSION = 1
 
 
 def response(url):
@@ -37,6 +38,9 @@ def public_image_components(reports):
 
 
 def project_osv(archive, ecosystem, requested):
+    def version_key(version):
+        return version.removeprefix("v") if ecosystem == "Go" else version
+
     by_name = {}
     for name, version in requested:
         by_name.setdefault(name, set()).add(version)
@@ -52,9 +56,10 @@ def project_osv(archive, ecosystem, requested):
             with source.open(member) as stream:
                 row = decode(stream.read(2 * 1024 * 1024 + 1))
             identifier = row.get("id")
-            if row.get("withdrawn") or not matches(identifier, ADVISORY):
+            if row.get("withdrawn"):
                 continue
-            cves = sorted({item for item in row.get("aliases", []) if matches(item, debian_tracker.CVE)})[:16]
+            valid_identifier = matches(identifier, ADVISORY)
+            cves = sorted({item for item in row.get("aliases", []) if matches(item, debian_tracker.CVE)})[:16] if valid_identifier else []
             for affected in row.get("affected", []):
                 package = affected.get("package", {})
                 name = package.get("name")
@@ -62,9 +67,12 @@ def project_osv(archive, ecosystem, requested):
                 # unqualified SBOM entry cannot reliably identify that suite.
                 if ecosystem == "Debian" or package.get("ecosystem") != ecosystem or name not in by_name:
                     continue
-                versions = set(affected.get("versions", []))
+                if not valid_identifier:
+                    unresolved.update((name, version) for version in by_name[name])
+                    continue
+                versions = {version_key(version) for version in affected.get("versions", []) if isinstance(version, str)}
                 for version in by_name[name]:
-                    if version in versions:
+                    if version_key(version) in versions:
                         matches_found.add((name, version, identifier, tuple(cves)))
                     elif affected.get("ranges"):
                         unresolved.add((name, version))
@@ -76,7 +84,7 @@ def project_osv(archive, ecosystem, requested):
 def refresh_public(directory, reports, instant):
     """Fixed public catalog URLs only. No package name, version, or host goes in a request."""
     date = debian_tracker.utc_date(instant)
-    result = {"observed_at": date, "kev": None, "images": {}}
+    result = {"schema_version": PROJECTION_VERSION, "observed_at": date, "kev": None, "images": {}}
     try:
         with response(KEV_URL) as stream:
             raw = stream.read(8 * 1024 * 1024 + 1)
@@ -112,8 +120,8 @@ def refresh_public(directory, reports, instant):
 def load_public(directory, instant):
     try:
         value = decode(protected_file(Path(directory).absolute() / "security-sources.json", os.geteuid(), MAX_PROJECTION))
-        fields(value, ("observed_at", "kev", "images"))
-        if timedelta(0) <= instant - timestamp(value["observed_at"]) < FEED_AGE:
+        fields(value, ("schema_version", "observed_at", "kev", "images"))
+        if value["schema_version"] == PROJECTION_VERSION and timedelta(0) <= instant - timestamp(value["observed_at"]) < FEED_AGE:
             return value
     except (OSError, ValueError, RecursionError):
         pass
@@ -173,12 +181,19 @@ def assess_host(report, tracker, sources, instant, interval):
                            "affected_runtime": "possible" if package and ids and owner["executable"] == "current_file" else "unknown"})
         listeners.append({**row, "owners": owners, "external_reachability": "unknown"})
     modules = report["modules"]
+    image_evidence = report.get("running_images", {})
+    image_discovery = image_evidence.get("discovery")
+    image_status = image_evidence.get("status", "unavailable")
+    if image_discovery is None and image_status == "observed":
+        image_status = "partial" if image_evidence["entries"] else "unavailable"
     return {"report_status": "current", "report_id": report["report_id"], "collected_at": report["collected_at"],
             "catalog_at": sources["observed_at"],
             "inventory_status": report.get("inventory_reference_status", "combined"),
             "package_security": package_result, "surface": {**surface, "listeners": listeners},
             "firewall": modules["hardening"], "published_ports": modules["ports"],
-            "image_evidence": report.get("running_images", {}).get("status", "unavailable"),
+            "image_evidence": image_status,
+            "image_discovery": image_discovery,
+            "image_omitted": image_evidence["omitted"] if image_discovery is not None else None,
             "images": list(image_findings(report, sources["images"])),
             "source_status": {name: modules[name]["status"] for name in (
                 "apt_indexes", "docker_engine", "docker_containers", "docker_images", "network_checks", "certificates",

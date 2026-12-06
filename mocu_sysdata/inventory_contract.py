@@ -11,6 +11,8 @@ MAX_MOUNTS = 512
 MAX_DOCKER_EXPORT = 512 * 1024
 MAX_ACTIVE_DOCKER_EXPORT = 160 * 1024
 ACTIVE_DOCKER_DISCOVERY = "active_systemd_cgroup_v2"
+DOCKER_DISCOVERY = enum("systemd_cgroup_v2", "approved_cgroup_v2", ACTIVE_DOCKER_DISCOVERY)
+DOCKER_COVERAGE_STATES = ("complete", "changed", "limit", "unsupported", "unverified_empty", "error")
 PACKAGE_ROW = obj(
     package=string(PACKAGE, 128),
     arch=string(ARCH, 24),
@@ -49,11 +51,11 @@ DOCKER_SCOPE = obj(
     snapshot_version=enum(1),
     observed_at=STAMP,
     daemon_active=nullable(BOOL),
-    discovery=enum("systemd_cgroup_v2", "approved_cgroup_v2", ACTIVE_DOCKER_DISCOVERY),
+    discovery=DOCKER_DISCOVERY,
     containers=array(CONTAINER, MAX_CONTAINERS),
 )
 DOCKER_SCOPE["properties"]["coverage"] = obj(
-    status=enum("complete", "changed", "limit", "unsupported", "unverified_empty", "error"),
+    status=enum(*DOCKER_COVERAGE_STATES),
     active_count=nullable(integer(MAX_CONTAINERS)),
 )
 DOCKER = obj(
