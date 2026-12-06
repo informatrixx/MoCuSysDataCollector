@@ -24,6 +24,6 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+# APT drops its download worker to the _apt account.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 InaccessiblePaths=-/etc/apt -/var/spool/cron -/run/docker.sock -/etc/mocu-sysdata-collector/smtp.password -/etc/mocu-sysdata-collector/v2-transport.passphrase -/var/lib/mocu-fleet-transport

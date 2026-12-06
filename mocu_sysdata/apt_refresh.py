@@ -25,7 +25,8 @@ def refresh(codenames, destination):
                           'Dir::Etc::sourceparts "empty";\nDir::Etc::netrc "/dev/null";\n'
                           'Dir::Etc::netrcparts "empty";\nAcquire::Languages "none";\n'
                           'Acquire::Retries "1";\nAcquire::https::Timeout "20";\n'
-                          'APT::Get::List-Cleanup "false";\n', encoding="ascii")
+                          'APT::Get::List-Cleanup "false";\nDir::Cache::pkgcache "";\n'
+                          'Dir::Cache::srcpkgcache "";\n', encoding="ascii")
         subprocess.run(["/usr/bin/apt-get", "--error-on=any", "--no-list-cleanup", "update"],
                        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "APT_CONFIG": str(policy)},
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240, check=True)
