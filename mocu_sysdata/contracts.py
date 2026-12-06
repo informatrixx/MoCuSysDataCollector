@@ -60,6 +60,19 @@ def encode(value):
 
 def validate(value, rule=SCHEMA):
     # The published schema uses this closed subset of JSON Schema.
+    if "oneOf" in rule:
+        matched = False
+        for choice in rule["oneOf"]:
+            try:
+                validate(value, choice)
+            except ValueError:
+                continue
+            if matched:
+                raise ValueError("oneOf")
+            matched = True
+        if not matched:
+            raise ValueError("oneOf")
+        return
     if "enum" in rule:
         if not any(type(value) is type(item) and value == item for item in rule["enum"]):
             raise ValueError("enum")

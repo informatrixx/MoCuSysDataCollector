@@ -219,11 +219,13 @@ def report_schema(version):
     from .inventory_contract import INVENTORY
     from .monitoring_contract import MONITORING
     from .report_delivery import DELIVERY
+    from .surface_contract import BUILDS, IMAGE_EVIDENCE, SURFACE
 
     return {
         **SCHEMA, "title": "MoCuSysDataCollector status and inventory report v3",
         "properties": {**SCHEMA["properties"], "schema_version": enum(3), "inventory": INVENTORY,
                        "monitoring": MONITORING, "delivery": DELIVERY,
+                       "surface": SURFACE, "software_builds": BUILDS, "running_images": IMAGE_EVIDENCE,
                        "disk_measurement_scope": enum("collector_namespace", "unknown")},
         "required": [*SCHEMA["required"], "inventory"],
     }
@@ -256,6 +258,10 @@ def validate_report(report, raw_size=None):
         if len(set(aliases)) != len(aliases):
             raise ValueError("duplicate_alias")
     if version == 3:
+        if "surface" in report:
+            from .surface_contract import check_surface
+
+            check_surface(report["surface"], projected=True)
         if "monitoring" in report:
             monitoring = report["monitoring"]
             collected = timestamp(report["collected_at"])
@@ -324,6 +330,9 @@ def validate_report(report, raw_size=None):
             raise ValueError("docker_inventory_policy")
         snapshot = docker["snapshot"]
         if snapshot is not None:
+            from .inventory_contract import check_docker_discovery
+
+            check_docker_discovery(snapshot)
             containers = snapshot["containers"]
             if len({item["alias"] for item in containers}) != len(containers):
                 raise ValueError("container_inventory_alias")

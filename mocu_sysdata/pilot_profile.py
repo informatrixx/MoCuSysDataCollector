@@ -1,6 +1,7 @@
 """Receiver-side coverage for the owner-approved Debian Docker pilot."""
 from .contracts import ALIAS, matches, timestamp
 from .fleet_contract import MAX_EXPORT_AGE
+from .inventory_contract import ACTIVE_DOCKER_DISCOVERY
 
 PROFILE = "debian-docker-v1"
 REQUIRED_EXPORTS = {
@@ -108,6 +109,8 @@ def coverage(report, profile, instant, fresh):
             aliases = profile["coverage_aliases"].get(area, [])
             if area == "network_checks":
                 aliases = set(aliases) | set(profile["network_checks"])
+            if area == "docker_containers":
+                aliases = docker_aliases(data, aliases, instant)
             by_alias = {row["alias"]: row for row in data.get("modules", {}).get(area, {}).get("records", [])}
             for alias in sorted(aliases) if aliases else [None]:
                 row = by_alias.get(alias)
@@ -152,10 +155,20 @@ def coverage(report, profile, instant, fresh):
     ), "areas": rows}
 
 
+def docker_aliases(report, configured, instant):
+    docker = report.get("inventory", {}).get("docker", {})
+    snapshot = docker.get("snapshot") or {}
+    if docker.get("status") == "partial" and snapshot.get("discovery") == ACTIVE_DOCKER_DISCOVERY and (
+        0 <= (instant - timestamp(snapshot["observed_at"])).total_seconds() < MAX_EXPORT_AGE
+    ):
+        return sorted(set(configured) | {row["alias"] for row in snapshot["containers"]})
+    return sorted(configured)
+
+
 def docker_state(report, alias, instant):
     docker = report["inventory"]["docker"]
     snapshot = docker.get("snapshot") or {}
-    fresh = docker.get("status") == "partial" and snapshot.get("discovery") == "approved_cgroup_v2" and (
+    fresh = docker.get("status") == "partial" and snapshot.get("discovery") in ("approved_cgroup_v2", ACTIVE_DOCKER_DISCOVERY) and (
         0 <= (instant - timestamp(snapshot["observed_at"])).total_seconds() < MAX_EXPORT_AGE
     )
     observed = next((row for row in snapshot.get("containers", []) if row["alias"] == alias), None) if fresh else None

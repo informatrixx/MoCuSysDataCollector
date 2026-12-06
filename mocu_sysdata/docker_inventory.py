@@ -17,9 +17,11 @@ from pathlib import Path
 
 from .contracts import ALIAS, SafeParser, decode, encode, matches, now, protected_file, validate
 from .fleet_contract import values_for
-from .fleet_inventory import DOCKER_EXPORT, DOCKER_ROLE_EXPORT
+from .fleet_inventory import DOCKER_ACTIVE_EXPORT, DOCKER_EXPORT, DOCKER_ROLE_EXPORT
 from .fleet_sources import CGROUP, docker_resources
-from .inventory_contract import DOCKER_SCOPE, MAX_CONTAINERS, MAX_DOCKER_EXPORT, MAX_MOUNTS, MOUNT
+from .inventory_contract import (
+    ACTIVE_DOCKER_DISCOVERY, DOCKER_SCOPE, MAX_ACTIVE_DOCKER_EXPORT, MAX_CONTAINERS, MAX_DOCKER_EXPORT, MAX_MOUNTS, MOUNT,
+)
 from .mail import atomic_write
 
 # Linux mount UAPI, available on the supported recent amd64/arm64 kernels.
@@ -157,36 +159,69 @@ def approved_roles(path):
     return roles
 
 
-def discover():
+class DiscoveryLimit(ValueError):
+    pass
+
+
+def discover(*, active_only=False, deadline=float("inf")):
     roles = {}
     with os.scandir(CGROUP) as scopes:
-        for scope in scopes:
+        for index, scope in enumerate(scopes, start=1):
+            if active_only and (index > 4096 or time.monotonic() >= deadline):
+                raise DiscoveryLimit("scan_limit")
             match = SCOPE.fullmatch(scope.name)
             if match and scope.is_dir(follow_symlinks=False):
+                if active_only:
+                    try:
+                        events = protected_file(Path(scope.path) / "cgroup.events", 0, 4096).splitlines()
+                    except FileNotFoundError:
+                        continue
+                    if b"populated 0" in events and b"populated 1" not in events:
+                        continue
+                    if b"populated 1" not in events or b"populated 0" in events:
+                        raise ValueError("cgroup_population")
                 identifier = match[1]
                 alias = "container-" + hashlib.sha256(identifier.encode("ascii")).hexdigest()[:16]
+                if alias in roles:
+                    raise ValueError("duplicate_container_alias")
                 roles[alias] = identifier
                 if len(roles) > MAX_CONTAINERS:
-                    raise ValueError("container_limit")
+                    raise DiscoveryLimit("container_limit")
     return roles
 
 
-def snapshot(roles=None):
+def active_discovery(deadline):
+    if not (CGROUP.parent / "cgroup.controllers").is_file() or not CGROUP.is_dir():
+        return {}, "unsupported"
+    try:
+        scopes = discover(active_only=True, deadline=deadline)
+        return scopes, "complete" if scopes else "unverified_empty"
+    except DiscoveryLimit:
+        return {}, "limit"
+    except (OSError, ValueError):
+        return {}, "error"
+
+
+def snapshot(roles=None, *, active_only=False):
     approved = roles is not None
-    identifiers = roles if approved else discover()
+    deadline = time.monotonic() + 15
+    if active_only:
+        identifiers, coverage = active_discovery(deadline)
+    else:
+        identifiers = roles if approved else discover()
     daemon = subprocess.run(
         ["/usr/bin/systemctl", "is-active", "--quiet", "docker.service"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
     )
     containers = []
-    deadline = time.monotonic() + 15
     for alias, identifier in sorted(identifiers.items()):
         resources = docker_resources(identifier)
-        state, mount_status, mounts = "unknown", "not_available", []
+        state, mount_status, mounts = "populated_cgroup" if active_only else "unknown", "not_available", []
         scope = CGROUP / f"docker-{identifier}.scope"
         try:
             pids = container_pids(scope)
-            state = "populated_cgroup" if pids else "empty_cgroup"
+            if not active_only:
+                state = "populated_cgroup" if pids else "empty_cgroup"
             if pids:
                 mount_status, mounts = container_mounts(scope, pids, deadline)
         except FileNotFoundError:
@@ -203,29 +238,52 @@ def snapshot(roles=None):
             "alias": alias, "state": state, "resource_status": resource_status,
             "resources": values_for("docker_containers", resources), "mount_status": mount_status, "mounts": mounts,
         })
-    return {
+    report = {
         "snapshot_version": 1, "observed_at": now(),
         "daemon_active": True if daemon.returncode == 0 else False if daemon.returncode == 3 else None,
         "discovery": "approved_cgroup_v2" if approved else "systemd_cgroup_v2", "containers": containers,
     }
+    if active_only:
+        report["discovery"] = ACTIVE_DOCKER_DISCOVERY
+        active_count = None
+        if coverage == "complete":
+            observed, observed_status = active_discovery(deadline)
+            if observed_status in ("complete", "unverified_empty"):
+                active_count = len(observed)
+                if observed != identifiers:
+                    coverage = "changed"
+                    report["containers"] = [row for row in containers if row["alias"] in observed]
+            else:
+                coverage = observed_status
+        report["coverage"] = {"status": coverage, "active_count": active_count}
+        if len(encode(report)) > MAX_ACTIVE_DOCKER_EXPORT:
+            # Preserve every resource record when optional mount details exceed the mail budget.
+            for row in report["containers"]:
+                if row["mounts"]:
+                    row.update(mount_status="limit", mounts=[])
+            if len(encode(report)) > MAX_ACTIVE_DOCKER_EXPORT:
+                report.update(containers=[], coverage={"status": "limit", "active_count": active_count})
+    return report
 
 
 def main():
     parser = SafeParser(prog="mocu-fleet-docker-inventory")
     parser.add_argument("--publish", action="store_true", help="Write the protected runtime export")
-    parser.add_argument("--roles", type=Path)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--roles", type=Path)
+    scope.add_argument("--active", action="store_true")
     args = parser.parse_args()
     try:
         if os.geteuid() != 0:
             raise ValueError("snapshot_role")
         roles = approved_roles(args.roles)
-        data = snapshot(roles)
+        data = snapshot(roles, active_only=args.active)
         validate(data, DOCKER_SCOPE)
         raw = encode(data)
         if len(raw) > MAX_DOCKER_EXPORT:
             raise ValueError("docker_snapshot_budget")
         if args.publish:
-            target = DOCKER_EXPORT if roles is None else DOCKER_ROLE_EXPORT
+            target = DOCKER_ACTIVE_EXPORT if args.active else DOCKER_EXPORT if roles is None else DOCKER_ROLE_EXPORT
             parent = target.parent
             info = parent.lstat()
             if info.st_uid != 0 or parent.is_symlink() or not parent.is_dir() or info.st_mode & 0o022:

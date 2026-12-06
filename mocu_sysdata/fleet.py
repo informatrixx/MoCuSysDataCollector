@@ -30,10 +30,11 @@ def options_for(options):
     if not isinstance(options, dict):
         raise ValueError("config_type")
     optional_switches = ("legacy_apt_view", "debian_archive_view", "installed_packages", "docker_inventory",
-                         "nodesource_inventory", "split_inventory")
-    options = {"monitoring": None, **dict.fromkeys(optional_switches, False), **options}
+                         "nodesource_inventory", "split_inventory", "docker_all_active")
+    options = {"monitoring": None, "security_inventory": False, **dict.fromkeys(optional_switches, False), **options}
     fields(options, ("sample_seconds", "system", "interfaces", "services", "exports", "legacy_apt_view",
-                     "debian_archive_view", "installed_packages", "docker_inventory", "nodesource_inventory", "split_inventory", "monitoring"))
+                     "debian_archive_view", "installed_packages", "docker_inventory", "nodesource_inventory", "split_inventory",
+                     "docker_all_active", "monitoring", "security_inventory"))
     if any(type(options[key]) is not bool for key in ("system", *optional_switches)) or (
         type(options["sample_seconds"]) is not int
     ) or not (
@@ -47,6 +48,12 @@ def options_for(options):
         or options["monitoring"] is None or options["legacy_apt_view"]
     ):
         raise ValueError("split_inventory_policy")
+    if type(options["security_inventory"]) is not bool or (
+        options["security_inventory"] and not options["split_inventory"]
+    ):
+        raise ValueError("security_inventory_requires_split")
+    if options["docker_all_active"] and not options["docker_inventory"]:
+        raise ValueError("docker_active_inventory_required")
     if options["monitoring"] is not None:
         from .monitoring import profile_for
         options["monitoring"] = profile_for(options["monitoring"])
@@ -240,7 +247,8 @@ def collect_v2(config, options, sample_state=None, options_identity=None):
         from .fleet_inventory import collect_inventory
         report["inventory"] = collect_inventory(inventory_packages, options.get("docker_inventory", False),
                                                  apt.get("archive_sources", ()), options.get("nodesource_inventory", False),
-                                                 (profile or {}).get("docker_roles", []) if options.get("split_inventory") else None)
+                                                 (profile or {}).get("docker_roles", []) if options.get("split_inventory") else None,
+                                                 docker_all_active=options.get("docker_all_active", False))
         report.update(schema_version=3, disk_measurement_scope="collector_namespace")
         if profile is not None:
             from .monitoring import collect as monitor
@@ -255,6 +263,14 @@ def collect_v2(config, options, sample_state=None, options_identity=None):
                                          collected_generation=collected_generation)
             report["monitoring"] = monitor(profile, apt_policy, sample_state, instant, system, interfaces,
                                            options["interfaces"], options_identity)
+        if options.get("security_inventory"):
+            from .security_exports import read_builds
+            from .surface_observer import read_surface
+
+            report["surface"] = read_surface(report["inventory"]["packages"]["entries"], timestamp(now()))
+            report["software_builds"], report["running_images"] = read_builds(
+                report["inventory"]["docker"]["snapshot"], timestamp(now())
+            )
         if not options.get("split_inventory") and len(encode(report)) > report_limit(3):
             raise ValueError("inventory_report_budget")
     if not options.get("split_inventory"):

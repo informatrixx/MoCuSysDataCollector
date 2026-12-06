@@ -4,7 +4,7 @@ from datetime import timedelta
 import pwd
 import uuid
 
-from .contracts import decode, fields, matches, protected_file, timestamp, validate
+from .contracts import decode, encode, fields, matches, protected_file, timestamp, validate
 from .fleet_contract import STAMP, enum, nullable, obj, string
 from .mail import UUID_PATTERN
 
@@ -32,7 +32,7 @@ def validate_delivery(report):
             packages["status"] == "not_available" or abs(
                 timestamp(packages["observed_at"]) - timestamp(at)
             ) > timedelta(minutes=5)
-        ) or "monitoring" in report or any(group["records"] or group["omitted"] for group in report["modules"].values()) or (
+        ) or any(key in report for key in ("monitoring", "surface", "running_images")) or any(group["records"] or group["omitted"] for group in report["modules"].values()) or (
             report["inventory"]["docker"]["status"] != "not_configured"
             or report["inventory"]["docker"]["snapshot"] is not None
             or report["inventory"]["docker"]["installed_components"]
@@ -43,7 +43,7 @@ def validate_delivery(report):
             raise ValueError("inventory_snapshot")
     elif (identifier is None) != (at is None) or (
         at is not None and not timedelta(0) <= timestamp(collected) - timestamp(at) < SNAPSHOT_AGE
-    ) or packages != EMPTY_PACKAGES:
+    ) or packages != EMPTY_PACKAGES or "software_builds" in report:
         raise ValueError("inventory_reference")
 
 
@@ -55,7 +55,8 @@ def inventory_document(report):
     from .fleet_contract import section
 
     result = deepcopy(report)
-    result.pop("monitoring", None)
+    for key in ("monitoring", "surface", "running_images"):
+        result.pop(key, None)
     result["report_id"] = result["legacy"]["report_id"] = str(uuid.uuid4())
     result["inventory"]["docker"] = {"status": "not_configured", "snapshot": None, "installed_components": []}
     result["modules"] = {name: section() for name in result["modules"]}
@@ -83,6 +84,11 @@ def refresh_requested(path, user, snapshot):
         return False
 
 
+def software_projection(report):
+    data = report.get("software_builds")
+    return None if data is None else {key: data.get(key) for key in ("entries", "omitted", "status", "discovery")}
+
+
 def bundle_for(report, previous=None, *, force=False):
     from .fleet_contract import validate_report
 
@@ -91,14 +97,30 @@ def bundle_for(report, previous=None, *, force=False):
     if "coverage" in candidate and candidate["status"] != "not_available":
         if previous is not None and all(previous[key] == report[key] for key in ("host_id", "environment")) and (
             timedelta(0) <= timestamp(report["collected_at"]) - timestamp(previous["collected_at"]) < SNAPSHOT_AGE
-        ) and stable_projection(candidate) == stable_projection(previous["inventory"]["packages"]) and not force:
+        ) and stable_projection(candidate) == stable_projection(previous["inventory"]["packages"]) and (
+            software_projection(report) == software_projection(previous)
+        ) and not force:
             snapshot = previous
         else:
             snapshot = inventory_document(report)
+            builds = snapshot.get("software_builds")
+            if builds is not None:
+                from .inventory_contract import MAX_INVENTORY_REPORT
+
+                if len(encode(snapshot)) > MAX_INVENTORY_REPORT:
+                    omitted = builds["omitted"]
+                    if "discovery" in builds:
+                        omitted = builds["discovery"]["active_count"]
+                    elif omitted is not None:
+                        omitted += len(builds["entries"])
+                    snapshot["software_builds"] = {**builds, "status": "limit", "omitted": omitted, "entries": []}
         identifier, at = snapshot["report_id"], snapshot["collected_at"]
         validate_report(snapshot)
     operations = {**report, "inventory": {**report["inventory"], "packages": EMPTY_PACKAGES},
                   "delivery": {"kind": "operations", "inventory_id": identifier, "inventory_at": at}}
+    operations.pop("software_builds", None)
+    if "surface" in operations and len(encode(operations)) > MAX_OPERATIONS_REPORT:
+        operations["surface"] = {**operations["surface"], "status": "limit", "listeners": []}
     validate_report(operations)
     return {"operations": operations, "snapshot": snapshot}
 
