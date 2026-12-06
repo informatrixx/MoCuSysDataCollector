@@ -16,13 +16,13 @@ ReadWritePaths=/var/lib/apt/lists
 TimeoutStartSec=255
 UMask=0027
 LimitCORE=0
-NoNewPrivileges=yes
+# Keep the UID transitions used by APT's HTTPS sandbox.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-# APT drops its download worker to the _apt account.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 InaccessiblePaths=-/etc/apt -/var/spool/cron -/run/docker.sock -/etc/mocu-sysdata-collector/smtp.password -/etc/mocu-sysdata-collector/v2-transport.passphrase -/var/lib/mocu-fleet-transport
