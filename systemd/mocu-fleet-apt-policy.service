@@ -1,0 +1,29 @@
+[Unit]
+Description=Observe the effective local APT policy for MoCu
+After=mocu-fleet-apt-refresh.service
+
+[Service]
+Type=oneshot
+User=root
+Group=mocu-fleet-report
+WorkingDirectory=/opt/mocu-sysdata-collector
+ExecStart=/usr/bin/python3 -B -m mocu_sysdata.apt_policy_export observe-policy --config /etc/mocu-sysdata-collector/config.json --output /run/mocu-fleet-apt-policy/policy.json
+RuntimeDirectory=mocu-fleet-apt-policy
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=90
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/apt/auth.conf -/etc/apt/auth.conf.d -/run/docker.sock -/var/spool/cron -/etc/mocu-sysdata-collector/smtp.password -/etc/mocu-sysdata-collector/v2-transport.passphrase -/var/lib/mocu-fleet-transport

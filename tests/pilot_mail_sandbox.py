@@ -14,6 +14,7 @@ from urllib.request import urlopen
 
 from mocu_sysdata.contracts import decode, encode, now, timestamp
 from mocu_sysdata.fleet_transport import INVENTORY_ATTACHMENT
+from mocu_sysdata.host_security import empty as empty_host_security, samba_values
 from mocu_sysdata.mail import SUBJECT, atomic_write
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -141,7 +142,7 @@ def exercise(root):
         atomic_write(root / "base.json", encode(base), mode=0o644)
         options = {"sample_seconds": 1, "system": True, "interfaces": {"loop": "lo"}, "services": {}, "exports": {},
                    "installed_packages": True, "debian_archive_view": True, "split_inventory": True,
-                   "security_inventory": True,
+                   "security_inventory": True, "host_security": True,
                    "monitoring": {"services": {}, "timers": {}, "mounts": {
                        "system": {"path": "/", "filesystem": None},
                        "readonly": {"path": str(readonly), "filesystem": "tmpfs"},
@@ -185,6 +186,13 @@ print("fixture_transport_files_denied")
         feedback = root / "feedback/inventory-refresh.json"
         surface_dir = root / "fixture-surface"
         surface_dir.mkdir()
+        security_dir = root / "fixture-host-security"
+        security_dir.mkdir()
+        safe = empty_host_security("partial")
+        safe.update(observed_at=now(), samba=samba_values(
+            f"[{CANARY}]\npath = {root}/{CANARY}\nguest ok = yes\nread only = no\n"
+        ), services=[{"alias": "docker", "executable": "replaced"}])
+        atomic_write(security_dir / "observations.json", encode(safe), mode=0o644)
         atomic_write(surface_dir / "surface.json", encode({
             "status": "complete", "scope": "host_network_namespace", "observed_count": 1,
             "observed_at": now(), "ownership_status": "complete", "ipv4_forwarding": False, "ipv6_forwarding": False,
@@ -197,7 +205,7 @@ print("fixture_transport_files_denied")
                 f"{PYTHON} -B -m mocu_sysdata.fleet collect --config {root}/base.json --options {root}/options.json "
                 f"--state {root}/state --output {outbox} --inventory-refresh {feedback} "
                 f"--transport-user {TRANSPORT.pw_name}", str(root / "spool"), probe=probe,
-                bind=f"{surface_dir}:/run/mocu-fleet-surface")
+                bind=f"{surface_dir}:/run/mocu-fleet-surface {security_dir}:/run/mocu-fleet-host-security")
         install(transport + ".service", "mocu-fleet-transport.service",
                 f"{PYTHON} -B -m mocu_sysdata.fleet_transport --config {root}/transport.json "
                 f"--state {root}/queue-state/queue --report {outbox} --inventory-refresh {feedback} --send",
@@ -250,6 +258,10 @@ print("fixture_transport_files_denied")
         listener = assessment["hosts"][0]["surface"]["listeners"][0]
         assert listener["binding"] == "loopback" and listener["external_reachability"] == "unknown"
         assert listener["owners"][0]["affected_runtime"] == "unknown"
+        assert assessment["hosts"][0]["configuration_findings"] == [
+            {"kind": "samba_guest_writable_configured", "count": 1},
+            {"kind": "running_executable_replaced", "alias": "docker"},
+        ]
         assert all(report["inventory"]["packages"]["count"] > 0 for report in reports)
         assert all(report["monitoring"]["system"]["daily_coverage"] == "insufficient" for report in reports)
         assert reports[0]["delivery"]["inventory_id"] == reports[1]["delivery"]["inventory_id"]

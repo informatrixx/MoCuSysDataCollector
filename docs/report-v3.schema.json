@@ -2578,6 +2578,408 @@
       ],
       "additionalProperties": false
     },
+    "host_security": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "ok",
+            "partial",
+            "not_available",
+            "stale",
+            "error"
+          ]
+        },
+        "observed_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+          "maxLength": 20,
+          "format": "date-time"
+        },
+        "firewall_status": {
+          "enum": [
+            "observed",
+            "partial",
+            "not_available"
+          ]
+        },
+        "firewall": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "family": {
+                "enum": [
+                  "ipv4",
+                  "ipv6"
+                ]
+              },
+              "input_policies": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "accept",
+                    "drop",
+                    "reject"
+                  ]
+                },
+                "maxItems": 8
+              },
+              "forward_policies": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "accept",
+                    "drop",
+                    "reject"
+                  ]
+                },
+                "maxItems": 8
+              },
+              "input_rules": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              },
+              "docker_user_rules": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 9223372036854775807
+              }
+            },
+            "required": [
+              "family",
+              "input_policies",
+              "forward_policies",
+              "input_rules",
+              "docker_user_rules"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 2
+        },
+        "nat": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "family": {
+                "enum": [
+                  "ipv4",
+                  "ipv6"
+                ]
+              },
+              "protocol": {
+                "enum": [
+                  "tcp",
+                  "udp"
+                ]
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "target_port": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "source_selector": {
+                "type": "boolean"
+              },
+              "destination_selector": {
+                "type": "boolean"
+              },
+              "interface_selector": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "family",
+              "protocol",
+              "port",
+              "target_port",
+              "source_selector",
+              "destination_selector",
+              "interface_selector"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 64
+        },
+        "nat_omitted": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "ssh": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "password": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "pubkey": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "keyboard_interactive": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "root": {
+              "enum": [
+                "yes",
+                "no",
+                "prohibit-password",
+                "forced-commands-only",
+                null
+              ]
+            },
+            "x11_forwarding": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "agent_forwarding": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "tcp_forwarding": {
+              "enum": [
+                "yes",
+                "no",
+                "local",
+                "remote",
+                null
+              ]
+            }
+          },
+          "required": [
+            "password",
+            "pubkey",
+            "keyboard_interactive",
+            "root",
+            "x11_forwarding",
+            "agent_forwarding",
+            "tcp_forwarding"
+          ],
+          "additionalProperties": false
+        },
+        "samba": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "shares": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "guest_shares": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            },
+            "guest_writable_shares": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9223372036854775807
+            }
+          },
+          "required": [
+            "shares",
+            "guest_shares",
+            "guest_writable_shares"
+          ],
+          "additionalProperties": false
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "alias": {
+                "type": "string",
+                "pattern": "[a-z][a-z0-9-]{0,31}",
+                "maxLength": 32
+              },
+              "executable": {
+                "enum": [
+                  "current_file",
+                  "replaced",
+                  "inactive",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "alias",
+              "executable"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 16
+        },
+        "running_kernel_source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "[0-9][A-Za-z0-9.+:~\\-]{0,127}",
+          "maxLength": 128
+        },
+        "running_kernel_release": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "[0-9][a-z0-9.+~\\-]{0,95}",
+          "maxLength": 96
+        },
+        "docker_publications": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "observed_at": {
+              "type": "string",
+              "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+              "maxLength": 20,
+              "format": "date-time"
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "container": {
+                    "type": "string",
+                    "pattern": "[a-z][a-z0-9-]{0,31}",
+                    "maxLength": 32
+                  },
+                  "family": {
+                    "enum": [
+                      "ipv4",
+                      "ipv6"
+                    ]
+                  },
+                  "protocol": {
+                    "enum": [
+                      "tcp",
+                      "udp"
+                    ]
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "target_port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "binding": {
+                    "enum": [
+                      "loopback",
+                      "restricted",
+                      "all"
+                    ]
+                  }
+                },
+                "required": [
+                  "container",
+                  "family",
+                  "protocol",
+                  "port",
+                  "target_port",
+                  "binding"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 64
+            }
+          },
+          "required": [
+            "observed_at",
+            "entries"
+          ],
+          "additionalProperties": false
+        },
+        "local_certificates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "alias": {
+                "type": "string",
+                "pattern": "[a-z][a-z0-9-]{0,31}",
+                "maxLength": 32
+              },
+              "expires_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                "maxLength": 20,
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "alias",
+              "expires_at"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 16
+        }
+      },
+      "required": [
+        "status",
+        "observed_at",
+        "firewall_status",
+        "firewall",
+        "nat",
+        "nat_omitted",
+        "ssh",
+        "samba",
+        "services",
+        "running_kernel_source",
+        "running_kernel_release",
+        "docker_publications",
+        "local_certificates"
+      ],
+      "additionalProperties": false
+    },
     "disk_measurement_scope": {
       "enum": [
         "collector_namespace",

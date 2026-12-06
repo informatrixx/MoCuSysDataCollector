@@ -1,0 +1,9 @@
+[Unit]
+Description=Observe the effective MoCu APT policy before the daily report
+
+[Timer]
+OnCalendar=*-*-* 05:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

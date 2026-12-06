@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from mocu_sysdata import apt_refresh, fleet_receiver, security_assessment, security_exports, surface_observer
+from mocu_sysdata import apt_refresh, fleet_receiver, host_security, security_assessment, security_exports, surface_observer
 from mocu_sysdata.contracts import decode, encode, now, timestamp, validate
 from mocu_sysdata.fleet_contract import values_for
 from mocu_sysdata.report_delivery import bundle_for, read_bundle
@@ -42,6 +42,53 @@ def osv_projection(ecosystem, requested, *advisories):
 
 
 class SecuritySurfaceTests(unittest.TestCase):
+    def test_host_metadata_has_no_names_paths_addresses_or_raw_arguments(self):
+        examples = ' '.join(('-A DOCKER -d 192.0.2.2/32 ! -i dock0 -p tcp -m tcp --dport 2259',
+                             '-m comment --comment', CANARY, '-j DNAT --to-destination 172.16.0.2:3306'))
+        nft = {"nftables": [{"chain": {"family": "ip", "table": "filter", "name": "INPUT",
+                                      "hook": "input", "policy": "accept"}}]}
+        firewall, nat, omitted = host_security.firewall_values(nft, {"ipv4": "*nat\n" + examples, "ipv6": ""})
+        self.assertEqual(omitted, 0)
+        self.assertEqual(nat, [{"family": "ipv4", "protocol": "tcp", "port": 2259, "target_port": 3306,
+                                "source_selector": False, "destination_selector": True, "interface_selector": True}])
+        observations = host_security.empty("partial")
+        observations.update(observed_at=AT, firewall=firewall, nat=nat, nat_omitted=0, firewall_status="observed",
+                            samba=host_security.samba_values(f"[{CANARY}]\npath = /tmp/{CANARY}\nguest ok = Yes\nread only = No"),
+                            ssh=host_security.ssh_values(f"passwordauthentication yes\nallowusers {CANARY}\n"))
+        raw = encode(observations)
+        for value in (CANARY, "192.0.2.2", "172.16.0.2", "dock0"):
+            self.assertNotIn(value.encode(), raw)
+        report = combined(AT)
+        report["host_security"] = observations
+        operations, inventory = read_bundle(bundle_for(report))
+        self.assertEqual(operations["host_security"], observations)
+        self.assertNotIn("host_security", inventory)
+        assessed = security_assessment.assess_host(operations, None, {"observed_at": None, "images": {}}, INSTANT, 86400)
+        self.assertEqual({row["kind"] for row in assessed["configuration_findings"]},
+                         {"samba_guest_writable_configured", "ssh_password_login_configured",
+                          "local_input_policy_accept_without_rules"})
+        with patch.object(host_security, "protected_file", return_value=raw):
+            stale = host_security.read_observations(INSTANT + timedelta(hours=1), {}, [])
+        self.assertEqual(stale["status"], "stale")
+        self.assertEqual(security_assessment.configuration_findings(stale), [])
+
+    def test_linux_tracker_uses_running_source_and_keeps_stale_observation_unknown(self):
+        report = combined(AT)
+        report["legacy"]["os"].update(id="debian", version_id="13")
+        obs = host_security.empty("partial")
+        obs.update(observed_at=AT, running_kernel_source="6.12.115-2", running_kernel_release="6.12.115-amd64")
+        report["host_security"] = obs
+        self.assertIn("linux", security_assessment.debian_tracker.scope_for([report])["trixie"])
+        tracker = {"coverage": {"trixie": {"linux"}}, "rules": {
+            ("trixie", "linux"): {"CVE-2026-1234": ("resolved", "6.12.118-1", "high")}}}
+        result = security_assessment.running_kernel_fix(report, tracker)
+        self.assertEqual(result["fix_version"], "6.12.118-1")
+        self.assertEqual(result["status"], "fix_listed")
+        with patch.object(host_security, "protected_file", return_value=encode(obs)):
+            unbound = host_security.read_observations(INSTANT, {"running": None, "installed": []}, [])
+        report["host_security"] = unbound
+        self.assertEqual(security_assessment.running_kernel_fix(report, tracker)["status"], "unknown")
+
     def test_kernel_socket_diagnostics_hide_unix_names(self):
         with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp, socket.socket(
             socket.AF_UNIX

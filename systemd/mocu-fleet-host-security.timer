@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh local MoCu host security observations
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=1min
+
+[Install]
+WantedBy=timers.target
