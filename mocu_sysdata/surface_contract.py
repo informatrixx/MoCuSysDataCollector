@@ -7,6 +7,7 @@ MAX_SURFACE_BYTES = 192 * 1024
 OWNER = obj(alias=ALIAS_RULE, container=nullable(ALIAS_RULE),
             executable=enum("current_file", "replaced", "unknown"),
             package=nullable(string(PACKAGE, 128)), arch=nullable(string(ARCH, 24)))
+OWNER["properties"]["unit"] = nullable(ALIAS_RULE)
 LISTENER = obj(alias=ALIAS_RULE, protocol=enum("tcp", "udp", "unix"),
                family=enum("ipv4", "ipv6", "unix"), port=nullable(integer(65535, 1)),
                binding=enum("loopback", "wildcard", "specific", "local"),

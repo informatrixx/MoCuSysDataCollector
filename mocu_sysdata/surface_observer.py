@@ -3,6 +3,7 @@ from collections import defaultdict
 import hashlib
 import ipaddress
 import os
+import pwd
 from pathlib import Path
 import re
 import socket
@@ -103,13 +104,15 @@ def owner_package(executable):
     return next(iter(matches_exact)) if len(matches_exact) == 1 else (None, None)
 
 
-def identify(proc, host_root, cache, owner_alias):
+def identify(proc, host_root, cache, owner_alias, units):
     container = None
     with (proc / "cgroup").open("rb") as stream:
         memberships = stream.read(4097)
     if len(memberships) > 4096:
         raise ValueError("socket_owner_scope")
     match = CONTAINER_SCOPE.search(memberships)
+    components = {component for line in memberships.splitlines() for component in line.split(b"/")}
+    matched_units = {unit_alias for unit, unit_alias in units.items() if unit in components}
     if match:
         container = alias("container-", match[1])
     fresh = "unknown"
@@ -125,10 +128,11 @@ def identify(proc, host_root, cache, owner_alias):
         if path not in cache and len(cache) < 48:
             cache[path] = owner_package(path)
         package, arch = cache.get(path, (None, None))
-    return {"alias": owner_alias, "container": container, "executable": fresh, "package": package, "arch": arch}
+    return {"alias": owner_alias, "container": container, "executable": fresh, "package": package, "arch": arch,
+            "unit": next(iter(matched_units)) if len(matched_units) == 1 else None}
 
 
-def owners_for(inodes, deadline):
+def owners_for(inodes, deadline, units):
     found, cache = defaultdict(list), {}
     root_inode = inode_key(Path("/").stat())
     scanned = 0
@@ -159,7 +163,7 @@ def owners_for(inodes, deadline):
                 with (proc / "stat").open("rb") as stream:
                     start = stream.read(8192).rsplit(b") ", 1)[-1].split()[19]
                 identity = alias("service-", entry.name.encode("ascii") + b":" + start)
-                owner = identify(proc, root_inode, cache, identity)
+                owner = identify(proc, root_inode, cache, identity, units)
                 for inode in matching:
                     if len(found[inode]) < 5:
                         found[inode].append(owner)
@@ -178,7 +182,7 @@ def forwarding(path):
         return None
 
 
-def observe():
+def observe(units=None):
     observed = {}
     completed = 0
     families = [(family, protocol) for family in (socket.AF_INET, socket.AF_INET6)
@@ -191,7 +195,7 @@ def observe():
         except (OSError, ValueError, struct.error):
             continue
     chosen = sorted(observed)[:MAX_LISTENERS]
-    owners, ownership = owners_for({row[0] for row in chosen if row[0]}, time.monotonic() + 8)
+    owners, ownership = owners_for({row[0] for row in chosen if row[0]}, time.monotonic() + 8, units or {})
     rows = []
     for inode, protocol, family, port, binding in chosen:
         candidates = owners.get(inode, [])
@@ -222,6 +226,10 @@ def read_surface(approved, instant):
         return {"observed_at": None, "status": "unavailable", "ownership_status": "unavailable",
                 "observed_count": None, "scope": "host_network_namespace",
                 "ipv4_forwarding": None, "ipv6_forwarding": None, "listeners": []}
+    return project_owners(value, approved)
+
+
+def project_owners(value, approved):
     arches = defaultdict(set)
     for row in approved:
         arches[row["package"]].add(row["arch"])
@@ -235,14 +243,31 @@ def read_surface(approved, instant):
     return value
 
 
-def main():
-    SafeParser(prog="mocu-fleet-surface").parse_args()
+def prior_public_packages():
+    from .report_delivery import read_bundle
+
     try:
-        data = observe()
-        if len(encode(data)) > MAX_SURFACE_BYTES:
-            data.update(status="limit", listeners=[])
+        uid = pwd.getpwnam("mocu-sysdata").pw_uid
+        _, snapshot = read_bundle(decode(protected_file(Path("/run/mocu-fleet/report.json"), uid, 3 * 1024 * 1024)))
+        return snapshot["inventory"]["packages"]["entries"] if snapshot else []
+    except (OSError, ValueError, KeyError, RecursionError):
+        return []
+
+
+def main():
+    parser = SafeParser(prog="mocu-fleet-surface")
+    parser.add_argument("--options", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        from .fleet import load_options
+
         if os.geteuid() != 0:
             raise ValueError("socket_producer_uid")
+        profile = load_options(args.options.absolute()).get("monitoring") or {}
+        units = {definition["unit"].encode("ascii"): name for name, definition in profile.get("services", {}).items()}
+        data = project_owners(observe(units), prior_public_packages())
+        if len(encode(data)) > MAX_SURFACE_BYTES:
+            data.update(status="limit", listeners=[])
         atomic_write(EXPORT, encode(data), mode=0o640)
         return 0
     except (OSError, ValueError, subprocess.SubprocessError):
