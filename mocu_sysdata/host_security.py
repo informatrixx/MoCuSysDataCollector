@@ -2,20 +2,22 @@
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
-import re
 import selectors
 import shlex
 import subprocess
 import time
 
-from .contracts import SafeParser, VERSION, decode, encode, matches, now, protected_file, timestamp, validate
-from .host_security_contract import HOST_SECURITY, PUBLICATIONS
+from .contracts import SafeParser, decode, encode, matches, now, protected_file, timestamp, validate
+from .host_security_contract import HOST_SECURITY_EXPORT, PUBLICATIONS, SSH_EXPORT
+from . import kernel_evidence
 from .mail import atomic_write
 
 EXPORT = Path("/run/mocu-fleet-host-security/observations.json")
 DEPLOYMENT_PORTS = Path("/run/mocu-sysdata-collector/security/published-ports.json")
+DEPLOYMENT_SSH = Path("/run/mocu-sysdata-collector/security/ssh.json")
 MAX_BYTES = 16 * 1024
 MAX_COMMAND_BYTES = 512 * 1024
+MAX_OBSERVATION_AGE = timedelta(minutes=20)
 
 
 def command(*args):
@@ -57,20 +59,39 @@ def ssh_values(raw):
             "tcp_forwarding": tcp if tcp in ("yes", "no", "local", "remote") else None}
 
 
+def ssh_observation(instant):
+    try:
+        values = ssh_values(command("/usr/sbin/sshd", "-G", "-e"))
+        if any(value is not None for value in values.values()):
+            return values
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    exported = decode(protected_file(DEPLOYMENT_SSH, 0, MAX_BYTES))
+    validate(exported, SSH_EXPORT)
+    if timedelta(0) <= instant - timestamp(exported["observed_at"]) < MAX_OBSERVATION_AGE:
+        return exported["values"]
+    return None
+
+
 def samba_values(raw):
     shares = []
+    defaults = {"guest ok": "no", "read only": "yes"}
     current = None
     for line in raw.splitlines():
         line = line.strip()
         if line.startswith("[") and line.endswith("]"):
-            current = None if line.lower() == "[global]" else {}
-            if current is not None:
+            current = defaults if line.lower() == "[global]" else {}
+            if current is not defaults:
                 shares.append(current)
         elif current is not None:
             name, sep, value = line.partition("=")
             if sep and name.strip().lower() in ("guest ok", "read only"):
-                current[name.strip().lower()] = value.strip().lower()
-    guests = [share for share in shares if share.get("guest ok") == "yes"]
+                truth = value.strip().lower()
+                if truth not in ("yes", "no"):
+                    raise ValueError("samba_boolean")
+                current[name.strip().lower()] = truth
+    effective = [defaults | share for share in shares]
+    guests = [share for share in effective if share["guest ok"] == "yes"]
     return {"shares": len(shares), "guest_shares": len(guests),
             "guest_writable_shares": sum(share.get("read only") == "no" for share in guests)}
 
@@ -153,27 +174,11 @@ def executable(unit):
     return "current_file"
 
 
-def kernel_source():
-    release = os.uname().release
-    if not matches(release, r"[0-9][a-z0-9.+~\-]{0,95}"):
-        return None
-    data = command("/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${source:Package}\t${source:Version}\t${Built-Using}",
-                   f"linux-image-{release}").split("\t")
-    if len(data) != 4 or data[0].strip() != "ii":
-        return None
-    if data[1] == "linux" and matches(data[2], VERSION):
-        return data[2]
-    if data[1].startswith("linux-signed-"):
-        found = re.search(r"(?:^|, )linux \(= ([^ )]+)\)(?:,|$)", data[3])
-        if found and matches(found[1], VERSION):
-            return found[1]
-    return None
-
-
 def empty(status):
     return {"status": status, "observed_at": None, "firewall_status": "not_available",
             "firewall": [], "nat": [], "nat_omitted": None, "ssh": None, "samba": None,
             "services": [], "running_kernel_source": None, "running_kernel_release": None,
+            "kernel_build_verified": False,
             "docker_publications": None, "local_certificates": []}
 
 
@@ -182,6 +187,10 @@ def sample(profile):
     release = os.uname().release
     if matches(release, r"[0-9][a-z0-9.+~\-]{0,95}"):
         value["running_kernel_release"] = release
+        proof = kernel_evidence.lookup(release)
+        if proof is not None:
+            value.update(running_kernel_source=proof["source_version"], kernel_build_verified=True,
+                         local_kernel_build_id=proof["build_id"])
     failures = (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError)
     groups = profile["services"]
     for alias, path in sorted(profile["local_certificates"].items()):
@@ -202,9 +211,8 @@ def sample(profile):
             state = "unknown"
         value["services"].append({"alias": alias, "executable": state})
     for key, read in (
-        ("ssh", lambda: ssh_values(command("/usr/sbin/sshd", "-T"))),
+        ("ssh", lambda: ssh_observation(timestamp(now()))),
         ("samba", lambda: samba_values(command("/usr/bin/testparm", "-s"))),
-        ("running_kernel_source", kernel_source),
     ):
         try:
             value[key] = read()
@@ -226,27 +234,31 @@ def sample(profile):
     )) or any(row["executable"] == "unknown" for row in value["services"]):
         value["status"] = "partial"
     value["observed_at"] = now()
-    validate(value, HOST_SECURITY)
+    validate(value, HOST_SECURITY_EXPORT)
     return value
 
 
-def read_observations(instant, kernels, approved):
+def read_observations(instant, kernels):
     try:
         value = decode(protected_file(EXPORT, 0, MAX_BYTES))
-        validate(value, HOST_SECURITY)
-        if not timedelta(0) <= instant - timestamp(value["observed_at"]) < timedelta(minutes=20):
+        validate(value, HOST_SECURITY_EXPORT)
+        if not timedelta(0) <= instant - timestamp(value["observed_at"]) < MAX_OBSERVATION_AGE:
             return empty("stale")
     except FileNotFoundError:
         return empty("not_available")
     except (OSError, ValueError, RecursionError):
         return empty("error")
-    exact = {(row["package"], row["arch"], row["installed"])
-             for row in approved if row.get("archive_source_match") and row.get("public_origin") == "debian"}
-    package = "linux-image-" + (kernels["running"] or "")
-    if value["running_kernel_release"] != kernels["running"] or not any(
-        row["package"] == package and (package, row["arch"], row["version"]) in exact
-               for row in kernels["installed"]):
+    measured = value.pop("local_kernel_build_id", None)
+    if not (value.get("kernel_build_verified") and measured is not None and
+            value["running_kernel_release"] == os.uname().release and
+            kernels["running"] in (None, value["running_kernel_release"]) and
+            measured == kernel_evidence.running_build_id()):
         value["running_kernel_source"] = None
+        value["kernel_build_verified"] = False
+        if value["running_kernel_release"] != kernels["running"]:
+            value["running_kernel_release"] = None
+        if value["status"] == "ok":
+            value["status"] = "partial"
     return value
 
 

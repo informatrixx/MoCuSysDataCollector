@@ -3,14 +3,17 @@ from datetime import timedelta
 import io
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from mocu_sysdata import apt_refresh, fleet_receiver, host_security, security_assessment, security_exports, surface_observer
+from mocu_sysdata import apt_refresh, fleet_receiver, host_security, kernel_evidence
+from mocu_sysdata import security_assessment, security_exports, surface_observer
 from mocu_sysdata.contracts import decode, encode, now, timestamp, validate
 from mocu_sysdata.fleet_contract import values_for
 from mocu_sysdata.report_delivery import bundle_for, read_bundle
@@ -80,26 +83,119 @@ class SecuritySurfaceTests(unittest.TestCase):
                          {"samba_guest_writable_configured", "ssh_password_login_configured",
                           "local_input_policy_accept_without_rules"})
         with patch.object(host_security, "protected_file", return_value=raw):
-            stale = host_security.read_observations(INSTANT + timedelta(hours=1), {}, [])
+            stale = host_security.read_observations(INSTANT + timedelta(hours=1), {})
         self.assertEqual(stale["status"], "stale")
         self.assertEqual(security_assessment.configuration_findings(stale), [])
 
     def test_linux_tracker_uses_running_source_and_keeps_stale_observation_unknown(self):
         report = combined(AT)
         report["legacy"]["os"].update(id="debian", version_id="13")
-        obs = host_security.empty("partial")
-        obs.update(observed_at=AT, running_kernel_source="6.12.115-2", running_kernel_release="6.12.115-amd64")
-        report["host_security"] = obs
-        self.assertIn("linux", security_assessment.debian_tracker.scope_for([report])["trixie"])
+        release = "6.12.115-amd64"
+        report["legacy"]["kernel"]["running"] = release
+        old, new = "a" * 40, "b" * 40
+        builds = [{"release": release, "build_id": build, "source_version": version}
+                  for build, version in ((old, "6.12.115-2"), (new, "6.12.118-1"))]
         tracker = {"coverage": {"trixie": {"linux"}}, "rules": {
             ("trixie", "linux"): {"CVE-2026-1234": ("resolved", "6.12.118-1", "high")}}}
-        result = security_assessment.running_kernel_fix(report, tracker)
-        self.assertEqual(result["fix_version"], "6.12.118-1")
-        self.assertEqual(result["status"], "fix_listed")
-        with patch.object(host_security, "protected_file", return_value=encode(obs)):
-            unbound = host_security.read_observations(INSTANT, {"running": None, "installed": []}, [])
-        report["host_security"] = unbound
+        options = {"services": {}, "local_certificates": {}}
+        for build, installed, expected in ((old, "6.12.115-2", "fix_listed"),
+                                           (old, "6.12.118-1", "fix_listed"),
+                                           (new, "6.12.118-1", "no_newer_fix_listed"),
+                                           ("c" * 40, "6.12.118-1", "unknown"), (None, "6.12.118-1", "unknown")):
+            with self.subTest(build=build, installed=installed), patch.object(
+                host_security.os, "uname", return_value=SimpleNamespace(release=release)
+            ), patch.object(kernel_evidence, "running_build_id", return_value=build), patch.object(
+                kernel_evidence, "registry", return_value=builds
+            ), patch.object(host_security, "now", return_value=AT), patch.object(
+                host_security, "command", side_effect=ValueError
+            ):
+                kernels = report["legacy"]["kernel"]
+                kernels["installed"] = [{"package": "linux-image-" + release, "version": installed, "arch": "amd64"}]
+                obs = host_security.sample(options)
+                with patch.object(host_security, "protected_file", return_value=encode(obs)):
+                    report["host_security"] = host_security.read_observations(INSTANT, kernels)
+                self.assertNotIn("local_kernel_build_id", report["host_security"])
+                self.assertEqual(security_assessment.running_kernel_fix(report, tracker)["status"], expected)
+                if expected == "fix_listed":
+                    self.assertIn("linux", security_assessment.debian_tracker.scope_for([report])["trixie"])
+        report["host_security"].update(running_kernel_source="6.12.118-1")
+        report["host_security"].pop("kernel_build_verified")
         self.assertEqual(security_assessment.running_kernel_fix(report, tracker)["status"], "unknown")
+        assessed = security_assessment.assess_host(
+            report, None, {"observed_at": None, "images": {}}, INSTANT, 86400
+        )
+        self.assertIsNone(assessed["host_security"]["running_kernel_source"])
+
+    def test_private_kernel_release_and_rebooted_local_proof_are_withheld(self):
+        release = "6.12.115-" + CANARY
+        obs = host_security.empty("partial") | {"observed_at": AT, "running_kernel_release": release,
+            "running_kernel_source": "6.12.115-2", "kernel_build_verified": True,
+            "local_kernel_build_id": "a" * 40}
+        with patch.object(host_security, "protected_file", return_value=encode(obs)), patch.object(
+            host_security.os, "uname", return_value=SimpleNamespace(release=release)
+        ), patch.object(kernel_evidence, "running_build_id", return_value="b" * 40):
+            report = host_security.read_observations(INSTANT, {"running": None})
+        self.assertIsNone(report["running_kernel_source"])
+        self.assertNotIn(CANARY.encode(), encode(report))
+        self.assertNotIn(b"a" * 40, encode(report))
+
+    def test_running_kernel_elf_note_and_signed_package_source(self):
+        identity = b"\x82" * 20
+        note = struct.pack("=III", 4, len(identity), 3) + b"GNU\0" + identity
+        self.assertEqual(kernel_evidence.build_id_from_notes(note), identity.hex())
+        self.assertIsNone(kernel_evidence.build_id_from_notes(note + note))
+        self.assertIsNone(kernel_evidence.build_id_from_notes(note[:-1]))
+        signed = {"Package": "linux-image-6.12.115-amd64", "Version": "6.12.115+2",
+                  "Source": "linux-signed-amd64", "Built-Using": "linux (= 6.12.115-2)"}
+        self.assertEqual(kernel_evidence.source_version(signed), "6.12.115-2")
+        self.assertIsNone(kernel_evidence.source_version({**signed, "Built-Using": "other (= 1.0)"}))
+
+    def test_samba_default_and_share_overrides_reach_assessment(self):
+        cases = [
+            ("[global]\nread only = No\n[guest]\nguest ok = Yes", (1, 1, 1)),
+            ("[global]\nread only = No\nguest ok = Yes\n[guest]", (1, 1, 1)),
+            ("[global]\nread only = No\nguest ok = Yes\n[guest]\nread only = yes\n[private]\nguest ok = no", (2, 1, 0)),
+            ("[guest]\nguest ok = Yes\nread only = No", (1, 1, 1)),
+        ]
+        for raw, expected in cases:
+            with self.subTest(expected=expected):
+                smb = host_security.samba_values(raw)
+                self.assertEqual(tuple(smb.values()), expected)
+                observations = host_security.empty("partial") | {"samba": smb}
+                findings = security_assessment.configuration_findings(observations)
+                self.assertEqual(findings, [{"kind": "samba_guest_writable_configured", "count": expected[2]}]
+                                 if expected[2] else [])
+
+    def test_ssh_uses_config_only_or_fresh_scalar_export(self):
+        with patch.object(host_security, "command", return_value="passwordauthentication no") as command:
+            good = host_security.ssh_observation(INSTANT)
+        command.assert_called_once_with("/usr/sbin/sshd", "-G", "-e")
+        self.assertIs(good["password"], False)
+        with patch.object(host_security, "command", side_effect=ValueError), patch.object(
+            host_security, "protected_file", return_value=encode({"observed_at": AT, "values": good})
+        ):
+            self.assertEqual(host_security.ssh_observation(INSTANT), good)
+            self.assertIsNone(host_security.ssh_observation(INSTANT + timedelta(hours=1)))
+
+    def test_apt_native_diagnostics_are_suppressed_even_on_failure(self):
+        script = """
+import ctypes
+import os
+from mocu_sysdata.apt_policy_export import quiet_apt
+with quiet_apt() as diagnostics:
+    try:
+        os.write(1, b'fixture-secret-synthetic')
+        os.write(2, b'fixture-secret-synthetic')
+        ctypes.CDLL(None).printf(b'fixture-secret-synthetic')
+        print('fixture-secret-synthetic')
+        raise ValueError('fixture-secret-synthetic')
+    except ValueError:
+        diagnostics.write(b'safe\\n')
+"""
+        output = subprocess.run([sys.executable, "-B", "-c", script],
+                                capture_output=True, check=True, cwd=SOURCE_DIR)
+        self.assertEqual(output.stdout, b"")
+        self.assertEqual(output.stderr, b"safe\n")
 
     def test_kernel_socket_diagnostics_hide_unix_names(self):
         with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp, socket.socket(

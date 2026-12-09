@@ -2966,6 +2966,9 @@
             "additionalProperties": false
           },
           "maxItems": 16
+        },
+        "kernel_build_verified": {
+          "type": "boolean"
         }
       },
       "required": [

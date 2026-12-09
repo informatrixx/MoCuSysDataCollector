@@ -13,6 +13,7 @@ SSH = obj(password=nullable(BOOL), pubkey=nullable(BOOL), keyboard_interactive=n
           root=nullable(enum("yes", "no", "prohibit-password", "forced-commands-only")),
           x11_forwarding=nullable(BOOL), agent_forwarding=nullable(BOOL),
           tcp_forwarding=nullable(enum("yes", "no", "local", "remote")))
+SSH_EXPORT = obj(observed_at=STAMP, values=SSH)
 SAMBA = obj(shares=integer(), guest_shares=integer(), guest_writable_shares=integer())
 SERVICE = obj(alias=ALIAS_RULE, executable=enum("current_file", "replaced", "inactive", "unknown"))
 PUBLICATION = obj(container=ALIAS_RULE, family=enum("ipv4", "ipv6"), protocol=enum("tcp", "udp"),
@@ -30,3 +31,7 @@ HOST_SECURITY = obj(
     docker_publications=nullable(PUBLICATIONS),
     local_certificates=array(CERTIFICATE, 16),
 )
+HOST_SECURITY["properties"]["kernel_build_verified"] = BOOL
+HOST_SECURITY_EXPORT = {**HOST_SECURITY, "properties": {
+    **HOST_SECURITY["properties"], "local_kernel_build_id": string(r"(?:[a-f0-9]{2}){16,64}", 128),
+}}

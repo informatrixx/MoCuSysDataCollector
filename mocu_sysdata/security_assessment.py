@@ -159,7 +159,8 @@ def image_findings(report, sources):
 
 
 def running_kernel_fix(report, tracker):
-    observed = report.get("host_security", {}).get("running_kernel_source")
+    evidence = report.get("host_security", {})
+    observed = evidence.get("running_kernel_source") if evidence.get("kernel_build_verified") is True else None
     release = debian_tracker.release_of(report)
     unknown = {"status": "unknown", "running_source_version": observed}
     if not observed or tracker is None or "linux" not in tracker["coverage"].get(release, ()):
@@ -229,6 +230,9 @@ def assess_host(report, tracker, sources, instant, interval):
         listeners.append({**row, "owners": owners, "external_reachability": "unknown"})
     modules = report["modules"]
     kernel = kernel_evidence(report, None)
+    observations = report.get("host_security")
+    if observations is not None and observations.get("kernel_build_verified") is not True:
+        observations = {**observations, "running_kernel_source": None, "kernel_build_verified": False}
     image_evidence = report.get("running_images", {})
     image_discovery = image_evidence.get("discovery")
     image_status = image_evidence.get("status", "unavailable")
@@ -242,8 +246,8 @@ def assess_host(report, tracker, sources, instant, interval):
             "omitted_package_fix_candidates": max(0, len(candidate_states) - 128),
             "running_kernel_fix": running_kernel_fix(report, tracker),
             "kernel_installed_comparison": {**kernel[1], "newer_compatible_installed": kernel[0]} if kernel else None,
-            "host_security": report.get("host_security"),
-            "configuration_findings": configuration_findings(report.get("host_security")),
+            "host_security": observations,
+            "configuration_findings": configuration_findings(observations),
             "firewall": modules["hardening"], "published_ports": modules["ports"],
             "image_evidence": image_status,
             "image_discovery": image_discovery,

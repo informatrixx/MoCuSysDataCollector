@@ -133,7 +133,7 @@ def scope_for(reports):
             scope.setdefault(release, set()).update(
                 row["source_package"] for row in inventory_rows(report) if row.get("source_package")
             )
-            if report.get("host_security", {}).get("running_kernel_source"):
+            if report.get("host_security", {}).get("kernel_build_verified") is True:
                 scope[release].add("linux")
     return scope
 

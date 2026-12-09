@@ -23,5 +23,6 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
+IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock -/run/containerd -/var/lib/docker -/var/lib/containerd -/etc/apt -/var/spool/cron -/etc/mocu-sysdata-collector/smtp.password -/etc/mocu-sysdata-collector/v2-transport.passphrase -/var/lib/mocu-fleet-transport

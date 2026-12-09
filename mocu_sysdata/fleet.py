@@ -277,8 +277,7 @@ def collect_v2(config, options, sample_state=None, options_identity=None):
             from .host_security import read_observations
             from .host_security import populate_modules
 
-            report["host_security"] = read_observations(timestamp(now()), legacy["kernel"],
-                                                        report["inventory"]["packages"]["entries"])
+            report["host_security"] = read_observations(timestamp(now()), legacy["kernel"])
             populate_modules(report, options, instant)
         if not options.get("split_inventory") and len(encode(report)) > report_limit(3):
             raise ValueError("inventory_report_budget")

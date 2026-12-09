@@ -14,7 +14,6 @@ from urllib.request import urlopen
 
 from mocu_sysdata.contracts import decode, encode, now, timestamp
 from mocu_sysdata.fleet_transport import INVENTORY_ATTACHMENT
-from mocu_sysdata.host_security import empty as empty_host_security, samba_values
 from mocu_sysdata.mail import SUBJECT, atomic_write
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -80,7 +79,7 @@ def exercise(root):
     def bix(*args, data=None):
         return call(PYTHON, "-B", "-m", "mocu_sysdata.bix_receiver", "--keys", str(root / "bix-keys"), *args, data=data)
 
-    def install(name, template, command=None, writable=None, delay=None, probe=None, bind=None):
+    def install(name, template, command=None, writable=None, delay=None, probe=None, bind=None, environment=None):
         if template:
             source = (PROJECT / "systemd" / template).read_text()
             source = source.replace("User=mocu-sysdata", f"User={COLLECTOR.pw_name}")
@@ -100,6 +99,8 @@ def exercise(root):
                 output.append(f"ExecStartPre={probe}")
             if bind is not None:
                 output.append(f"BindReadOnlyPaths={bind}")
+            if environment is not None:
+                output.append(f"Environment={environment}")
             text = "\n".join(output) + "\n"
         else:
             text = f"[Timer]\nOnActiveSec={delay}s\nOnUnitInactiveSec=12s\nAccuracySec=100ms\n"
@@ -139,6 +140,9 @@ def exercise(root):
         base = decode((PROJECT / "examples/config.sandbox.json").read_bytes())
         suite = "trixie" if "VERSION_ID=\"13\"" in Path("/etc/os-release").read_text() else "bookworm"
         base.update(apt_codenames=[suite, suite + "-updates", suite + "-security"], filesystems={"system": "/"})
+        marker = root / "apt-updated.json"
+        atomic_write(marker, encode({"schema_version": 1, "updated_at": now()}), mode=0o644)
+        base["apt_success"] = {"path": str(marker), "uid": 0}
         atomic_write(root / "base.json", encode(base), mode=0o644)
         options = {"sample_seconds": 1, "system": True, "interfaces": {"loop": "lo"}, "services": {}, "exports": {},
                    "installed_packages": True, "debian_archive_view": True, "split_inventory": True,
@@ -146,7 +150,8 @@ def exercise(root):
                    "monitoring": {"services": {}, "timers": {}, "mounts": {
                        "system": {"path": "/", "filesystem": None},
                        "readonly": {"path": str(readonly), "filesystem": "tmpfs"},
-                   }, "host_mount_export": {"path": str(root / "mount-export/host.json"), "uid": COLLECTOR.pw_uid}}}
+                   }, "host_mount_export": {"path": str(root / "mount-export/host.json"), "uid": COLLECTOR.pw_uid},
+                       "apt_policy": {"path": str(root / "apt-policy/policy.json"), "uid": 0}}}
         atomic_write(root / "options.json", encode(options), mode=0o644)
         call("/usr/sbin/runuser", "-u", COLLECTOR.pw_name, "--", PYTHON, "-B", "-m", "mocu_sysdata.mount_observer",
              "--options", str(root / "options.json"))
@@ -188,11 +193,98 @@ print("fixture_transport_files_denied")
         surface_dir.mkdir()
         security_dir = root / "fixture-host-security"
         security_dir.mkdir()
-        safe = empty_host_security("partial")
-        safe.update(observed_at=now(), samba=samba_values(
-            f"[{CANARY}]\npath = {root}/{CANARY}\nguest ok = yes\nread only = no\n"
-        ), services=[{"alias": "docker", "executable": "replaced"}])
-        atomic_write(security_dir / "observations.json", encode(safe), mode=0o644)
+        ssh_conf = root / "ssh"
+        ssh_conf.mkdir()
+        custom_key = root / "custom-host-key"
+        for key in (ssh_conf / "ssh_host_ed25519_key", custom_key):
+            atomic_write(key, CANARY.encode())
+        atomic_write(ssh_conf / "sshd_config", (
+            f"HostKey /etc/ssh/ssh_host_ed25519_key\nHostKey {custom_key}\nPasswordAuthentication no\n"
+            f"AllowUsers {CANARY}\n"
+        ).encode())
+        smb = root / "smb.conf"
+        valid_smb = (f"[global]\nread only = no\n[fixture]\npath = {root}\nguest ok = yes\n"
+                     f"root preexec = /bin/true --password={CANARY}\n").encode()
+        atomic_write(smb, valid_smb)
+        firewall = root / "firewall.py"
+        atomic_write(firewall, ("""import sys, time
+if sys.argv[1] == "nft":
+    print('{"nftables":[]}')
+elif sys.argv[1] == "iptables-save":
+    print('*nat\\n-A DOCKER -p tcp --dport 2259 -m comment --comment %s -j DNAT --to-destination 192.0.2.1:3306\\nCOMMIT')
+elif sys.argv[1] == "iptables-legacy-save" and len(sys.argv) > 2:
+    print('%s', file=sys.stderr, flush=True)
+    time.sleep(8)
+""" % (CANARY, CANARY)).encode())
+        producer = root / "host-producer.py"
+        atomic_write(producer, f"""from pathlib import Path
+import sys
+from mocu_sysdata import host_security, kernel_evidence
+host_security.EXPORT = Path(sys.argv.pop(1))
+kernel_evidence.REGISTRY = Path({str(root / 'no-kernel-registry')!r})
+host_security.DEPLOYMENT_SSH = Path({str(root / 'ssh-export.json')!r})
+from mocu_sysdata.host_security import command
+def fixture_command(*args):
+    if args[0].startswith("/usr/sbin/") and Path(args[0]).name in (
+        "nft", "iptables-save", "ip6tables-save", "iptables-legacy-save", "ip6tables-legacy-save"
+    ):
+        return command({PYTHON!r}, {str(firewall)!r}, Path(args[0]).name,
+                       *(["timeout"] if Path({str(root / 'time-out-firewall')!r}).exists() else []))
+    return command(*args)
+host_security.command = fixture_command
+raise SystemExit(host_security.main())
+""".encode())
+        atomic_write(root / "ssh-export.json", encode({"observed_at": now(), "values": {
+            "password": False, "pubkey": True, "keyboard_interactive": None, "root": None,
+            "x11_forwarding": None, "agent_forwarding": None, "tcp_forwarding": None,
+        }}), mode=0o644)
+        host_unit = prefix + "-host-security.service"
+        trace = security_dir / "trace"
+        strace = os.getenv("MOCU_TEST_STRACE") or shutil.which("strace")
+        install(host_unit, "mocu-fleet-host-security.service",
+                f"{strace} -f -q -e trace=open,openat,openat2 -s 256 -o {trace} "
+                f"{PYTHON} -B {producer} {security_dir}/observations.json --options {root}/options.json",
+                str(security_dir), bind=f"{ssh_conf}:/etc/ssh {smb}:/etc/samba/smb.conf",
+                environment=f"PYTHONPATH={PROJECT}")
+        apt_dir = root / "apt-policy"
+        apt_dir.mkdir()
+        lists = apt_dir / "lists"
+        lists.mkdir()
+        sources = root / "sources.list"
+        apt_conf = root / "apt.conf"
+        valid_sources = f"deb http://fixture:{CANARY}@apt.example.invalid/debian {suite} main\n".encode()
+        atomic_write(sources, valid_sources)
+        atomic_write(apt_conf, (f'Dir::Etc::parts "/nonexistent";\nDir::Etc::main "/dev/null";\n'
+                                f'Dir::Etc::sourcelist "{sources}";\nDir::Etc::sourceparts "/nonexistent";\n'
+                                f'Dir::State::lists "{lists}";\n'
+                                f'Acquire::http::Proxy "http://fixture:{CANARY}@proxy.example.invalid/";\n').encode())
+        apt_unit = prefix + "-apt-policy.service"
+        install(apt_unit, "mocu-fleet-apt-policy.service",
+                f"{PYTHON} -B -m mocu_sysdata.apt_policy_export observe-policy --config {root}/base.json "
+                f"--output {apt_dir}/policy.json", str(apt_dir), environment=f"APT_CONFIG={apt_conf}")
+        call("/usr/bin/systemctl", "daemon-reload")
+        atomic_write(root / "time-out-firewall", b"")
+        atomic_write(smb, f"[fixture]\ninclude = {root}/{CANARY}\nread only = {CANARY}\n".encode())
+        call("/usr/bin/systemctl", "start", host_unit)
+        failed_source = (security_dir / "observations.json").read_bytes()
+        assert CANARY.encode() not in failed_source and decode(failed_source)["firewall_status"] != "observed"
+        for name in (b"ssh_host_ed25519_key", b"custom-host-key"):
+            assert name not in trace.read_bytes()
+        (root / "time-out-firewall").unlink()
+        atomic_write(smb, valid_smb)
+        call("/usr/bin/systemctl", "start", host_unit, apt_unit)
+        observed = (security_dir / "observations.json").read_bytes()
+        assert CANARY.encode() not in observed and decode(observed)["ssh"]["password"] is False
+        assert decode(observed)["samba"]["guest_writable_shares"] == 1
+        assert decode(observed)["nat"][0]["port"] == 2259
+        assert CANARY.encode() not in (apt_dir / "policy.json").read_bytes()
+        for name in (b"ssh_host_ed25519_key", b"custom-host-key"):
+            assert name not in trace.read_bytes()
+        atomic_write(sources, f"invalid-{CANARY} malformed\n".encode())
+        failed = subprocess.run(["/usr/bin/systemctl", "start", apt_unit], capture_output=True, timeout=30)
+        assert failed.returncode != 0 and not (apt_dir / "policy.json").exists()
+        atomic_write(sources, valid_sources)
+        call("/usr/bin/systemctl", "start", apt_unit)
         atomic_write(surface_dir / "surface.json", encode({
             "status": "complete", "scope": "host_network_namespace", "observed_count": 1,
             "observed_at": now(), "ownership_status": "complete", "ipv4_forwarding": False, "ipv6_forwarding": False,
@@ -260,7 +352,6 @@ print("fixture_transport_files_denied")
         assert listener["owners"][0]["affected_runtime"] == "unknown"
         assert assessment["hosts"][0]["configuration_findings"] == [
             {"kind": "samba_guest_writable_configured", "count": 1},
-            {"kind": "running_executable_replaced", "alias": "docker"},
         ]
         assert all(report["inventory"]["packages"]["count"] > 0 for report in reports)
         assert all(report["monitoring"]["system"]["daily_coverage"] == "insufficient" for report in reports)
@@ -271,6 +362,7 @@ print("fixture_transport_files_denied")
         assert local["system"]["read_only"] is True and host["system"]["read_only"] is False
         assert host["readonly"]["read_only"] is True and host["readonly"]["measurement_scope"] == "host"
         logs = call("/usr/bin/journalctl", "--unit", collect + ".service", "--unit", transport + ".service",
+                    "--unit", host_unit, "--unit", apt_unit,
                     "--output=cat", "--no-pager")
         assert logs.count(b"fixture_transport_files_denied") >= 2
         assert CANARY.encode() not in logs and b"PRIVATE KEY BLOCK" not in logs
@@ -295,7 +387,9 @@ print("fixture_transport_files_denied")
 
 
 if __name__ == "__main__":
-    if os.geteuid() != 0 or not UNIT_DIR.is_dir() or not shutil.which("mailpit"):
-        sys.exit("requires a systemd Debian test host with root and Mailpit")
+    if os.geteuid() != 0 or not UNIT_DIR.is_dir() or not all(shutil.which(name) for name in (
+        "mailpit", "sshd", "testparm"
+    )) or not (os.getenv("MOCU_TEST_STRACE") or shutil.which("strace")):
+        sys.exit("requires a systemd Debian test host with root, Mailpit, OpenSSH, testparm and strace")
     with TemporaryDirectory(prefix="mocu-issue4-fixture-", dir="/run") as directory:
         exercise(Path(directory))

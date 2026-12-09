@@ -1,5 +1,6 @@
 """Read an approved scalar projection of the effective APT policy."""
 from datetime import timedelta
+import fcntl
 import os
 import stat
 import sys
@@ -13,6 +14,17 @@ from .monitoring_contract import APT_POLICY_EXPORT
 
 MAX_POLICY_BYTES = 192 * 1024
 APT_UPDATE = obj(schema_version=enum(1), updated_at=STAMP)
+
+
+def quiet_apt():
+    """Keep native libapt streams hidden through process exit and final flushes."""
+    for stream in (sys.stdout, sys.stderr):
+        stream.flush()
+    diagnostics = os.fdopen(os.dup(2), "wb", buffering=0)
+    with open(os.devnull, "wb") as sink:
+        for fd in (1, 2):
+            os.dup2(sink.fileno(), fd)
+    return diagnostics
 
 
 def dpkg_generation():
@@ -133,7 +145,12 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()
+    diagnostics = None
+    observed_output = None
+    lock = None
     try:
+        if args.fact == "observe-policy":
+            diagnostics = quiet_apt()
         if args.fact == "generation" and args.output is None:
             sys.stdout.buffer.write(encode(dpkg_generation()) + b"\n")
             return 0
@@ -151,6 +168,10 @@ def main():
 
             if os.geteuid() != 0 or args.config is None:
                 raise ValueError("apt_policy_producer")
+            lock_path = path.with_name(path.name + ".lock")
+            lock = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            observed_output = path
             value = local_policy(load_config(args.config.absolute()))
         else:
             raw = sys.stdin.buffer.read(MAX_POLICY_BYTES + 1)
@@ -162,9 +183,23 @@ def main():
                 raise ValueError("apt_generation_changed")
         atomic_write(path, encode(value), mode=0o640)
         return 0
-    except (OSError, ValueError, RecursionError, SystemError, ImportError):
-        print("apt_evidence_unavailable", file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, SystemError, ImportError):
+        if observed_output is not None:
+            try:
+                # A failed observation cannot substantiate the previous policy.
+                observed_output.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if diagnostics is None:
+            print("apt_evidence_unavailable", file=sys.stderr)
+        else:
+            diagnostics.write(b"apt_evidence_unavailable\n")
         return 1
+    finally:
+        if lock is not None:
+            os.close(lock)
+        if diagnostics is not None:
+            diagnostics.close()
 
 
 if __name__ == "__main__":

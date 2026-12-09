@@ -266,8 +266,13 @@ def validate_report(report, raw_size=None):
                 raise ValueError("host_security_clock")
             if host_security["status"] in ("ok", "partial") and observed is None:
                 raise ValueError("host_security_missing_observation")
-            if host_security["running_kernel_source"] and host_security["running_kernel_release"] != report["legacy"]["kernel"]["running"]:
+            if host_security.get("kernel_build_verified") and (
+                not host_security["running_kernel_source"] or not host_security["running_kernel_release"]
+                or report["legacy"]["kernel"]["running"] not in (None, host_security["running_kernel_release"])
+            ):
                 raise ValueError("host_security_kernel_binding")
+            if host_security.get("kernel_build_verified") is False and host_security["running_kernel_source"] is not None:
+                raise ValueError("host_security_unverified_kernel")
             for name in ("services", "local_certificates"):
                 if len({row["alias"] for row in host_security[name]}) != len(host_security[name]):
                     raise ValueError("host_security_duplicate_alias")
