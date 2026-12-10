@@ -220,12 +220,14 @@ def report_schema(version):
     from .monitoring_contract import MONITORING
     from .report_delivery import DELIVERY
     from .surface_contract import BUILDS, IMAGE_EVIDENCE, SURFACE
+    from .host_security_contract import HOST_SECURITY
 
     return {
         **SCHEMA, "title": "MoCuSysDataCollector status and inventory report v3",
         "properties": {**SCHEMA["properties"], "schema_version": enum(3), "inventory": INVENTORY,
                        "monitoring": MONITORING, "delivery": DELIVERY,
                        "surface": SURFACE, "software_builds": BUILDS, "running_images": IMAGE_EVIDENCE,
+                       "host_security": HOST_SECURITY,
                        "disk_measurement_scope": enum("collector_namespace", "unknown")},
         "required": [*SCHEMA["required"], "inventory"],
     }
@@ -258,6 +260,22 @@ def validate_report(report, raw_size=None):
         if len(set(aliases)) != len(aliases):
             raise ValueError("duplicate_alias")
     if version == 3:
+        if host_security := report.get("host_security"):
+            observed = host_security["observed_at"]
+            if observed and not timedelta(minutes=-5) <= timestamp(report["collected_at"]) - timestamp(observed) <= timedelta(minutes=20):
+                raise ValueError("host_security_clock")
+            if host_security["status"] in ("ok", "partial") and observed is None:
+                raise ValueError("host_security_missing_observation")
+            if host_security.get("kernel_build_verified") and (
+                not host_security["running_kernel_source"] or not host_security["running_kernel_release"]
+                or report["legacy"]["kernel"]["running"] not in (None, host_security["running_kernel_release"])
+            ):
+                raise ValueError("host_security_kernel_binding")
+            if host_security.get("kernel_build_verified") is False and host_security["running_kernel_source"] is not None:
+                raise ValueError("host_security_unverified_kernel")
+            for name in ("services", "local_certificates"):
+                if len({row["alias"] for row in host_security[name]}) != len(host_security[name]):
+                    raise ValueError("host_security_duplicate_alias")
         if "surface" in report:
             from .surface_contract import check_surface
 

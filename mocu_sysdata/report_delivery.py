@@ -32,7 +32,7 @@ def validate_delivery(report):
             packages["status"] == "not_available" or abs(
                 timestamp(packages["observed_at"]) - timestamp(at)
             ) > timedelta(minutes=5)
-        ) or any(key in report for key in ("monitoring", "surface", "running_images")) or any(group["records"] or group["omitted"] for group in report["modules"].values()) or (
+        ) or any(key in report for key in ("monitoring", "surface", "running_images", "host_security")) or any(group["records"] or group["omitted"] for group in report["modules"].values()) or (
             report["inventory"]["docker"]["status"] != "not_configured"
             or report["inventory"]["docker"]["snapshot"] is not None
             or report["inventory"]["docker"]["installed_components"]
@@ -55,7 +55,7 @@ def inventory_document(report):
     from .fleet_contract import section
 
     result = deepcopy(report)
-    for key in ("monitoring", "surface", "running_images"):
+    for key in ("monitoring", "surface", "running_images", "host_security"):
         result.pop(key, None)
     result["report_id"] = result["legacy"]["report_id"] = str(uuid.uuid4())
     result["inventory"]["docker"] = {"status": "not_configured", "snapshot": None, "installed_components": []}

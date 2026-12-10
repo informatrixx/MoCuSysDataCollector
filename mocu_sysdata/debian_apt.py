@@ -324,7 +324,7 @@ def verified_source_reader(apt_pkg, cache, verified, output, candidate_proofs=No
                     if len(candidate_proofs) >= 4096:
                         break
                     if candidate.arch != installed.arch or not matches(candidate.ver_str, VERSION) or (
-                        apt_pkg.version_compare(candidate.ver_str, installed.ver_str) <= 0
+                        apt_pkg.version_compare(candidate.ver_str, installed.ver_str) < 0
                     ):
                         continue
                     source_name, source_version = source_tuple(records, name, candidate, verified)

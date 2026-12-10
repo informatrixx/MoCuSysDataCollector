@@ -30,11 +30,11 @@ def options_for(options):
     if not isinstance(options, dict):
         raise ValueError("config_type")
     optional_switches = ("legacy_apt_view", "debian_archive_view", "installed_packages", "docker_inventory",
-                         "nodesource_inventory", "split_inventory", "docker_all_active")
+                         "nodesource_inventory", "split_inventory", "docker_all_active", "host_security")
     options = {"monitoring": None, "security_inventory": False, **dict.fromkeys(optional_switches, False), **options}
     fields(options, ("sample_seconds", "system", "interfaces", "services", "exports", "legacy_apt_view",
                      "debian_archive_view", "installed_packages", "docker_inventory", "nodesource_inventory", "split_inventory",
-                     "docker_all_active", "monitoring", "security_inventory"))
+                     "docker_all_active", "monitoring", "security_inventory", "host_security"))
     if any(type(options[key]) is not bool for key in ("system", *optional_switches)) or (
         type(options["sample_seconds"]) is not int
     ) or not (
@@ -52,6 +52,8 @@ def options_for(options):
         options["security_inventory"] and not options["split_inventory"]
     ):
         raise ValueError("security_inventory_requires_split")
+    if options["host_security"] and not options["security_inventory"]:
+        raise ValueError("host_security_requires_security_inventory")
     if options["docker_all_active"] and not options["docker_inventory"]:
         raise ValueError("docker_active_inventory_required")
     if options["monitoring"] is not None:
@@ -271,6 +273,12 @@ def collect_v2(config, options, sample_state=None, options_identity=None):
             report["software_builds"], report["running_images"] = read_builds(
                 report["inventory"]["docker"]["snapshot"], timestamp(now())
             )
+        if options.get("host_security"):
+            from .host_security import read_observations
+            from .host_security import populate_modules
+
+            report["host_security"] = read_observations(timestamp(now()), legacy["kernel"])
+            populate_modules(report, options, instant)
         if not options.get("split_inventory") and len(encode(report)) > report_limit(3):
             raise ValueError("inventory_report_budget")
     if not options.get("split_inventory"):

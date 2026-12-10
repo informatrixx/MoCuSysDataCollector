@@ -21,8 +21,16 @@ UTC = timezone.utc
 def profile_for(profile):
     if not isinstance(profile, dict):
         raise ValueError("monitoring_type")
-    profile = {"cron": {}, "host_mount_export": None, "docker_roles": [], "apt_policy": None, **profile}
-    fields(profile, ("services", "timers", "mounts", "cron", "host_mount_export", "docker_roles", "apt_policy"))
+    profile = {"cron": {}, "host_mount_export": None, "docker_roles": [], "apt_policy": None,
+               "local_certificates": {}, **profile}
+    fields(profile, ("services", "timers", "mounts", "cron", "host_mount_export", "docker_roles", "apt_policy",
+                     "local_certificates"))
+    certs = profile["local_certificates"]
+    if not isinstance(certs, dict) or len(certs) > MAX_CHECKS or any(
+        not matches(alias, ALIAS) or not matches(path, r"/etc/letsencrypt/live/[A-Za-z0-9][A-Za-z0-9.-]{0,252}/cert\.pem")
+        for alias, path in certs.items()
+    ):
+        raise ValueError("certificate_scope")
     roles = profile["docker_roles"]
     if not isinstance(roles, list) or len(roles) > MAX_CHECKS or not all(matches(alias, ALIAS) for alias in roles) or (
         len(roles) != len(set(roles))

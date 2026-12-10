@@ -41,6 +41,7 @@ COMPONENT = {"oneOf": [
     for ecosystem, pattern in COMPONENT_VERSIONS.items()
 ]}
 BUILD = obj(**BUILD_KEY["properties"], components=array(COMPONENT, 4096))
+BUILD["properties"]["sbom_omitted"] = integer(100000)
 DISCOVERY = obj(mode=DOCKER_DISCOVERY, status=enum(*DOCKER_COVERAGE_STATES, "scoped"),
                 active_count=nullable(integer(MAX_CONTAINERS)), observed_count=integer(MAX_CONTAINERS))
 BUILDS = obj(status=enum("observed", "partial", "unavailable", "limit"),

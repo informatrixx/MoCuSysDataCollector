@@ -10,6 +10,8 @@ from .inventory_contract import ACTIVE_DOCKER_DISCOVERY, MAX_CONTAINERS
 from .mail import atomic_write
 from .surface_contract import BUILD, RUNTIME_BUILD
 from .fleet_contract import STAMP, array, enum, obj
+from .host_security_contract import PUBLICATIONS, SSH_EXPORT
+from .host_security import DEPLOYMENT_PORTS, DEPLOYMENT_SSH
 
 CATALOG = Path("/etc/mocu-sysdata-collector/public-builds.json")
 LIVE = Path("/run/mocu-sysdata-collector/security/running-images.json")
@@ -64,22 +66,28 @@ def read_builds(docker, instant):
 
 def main():
     parser = SafeParser(prog="mocu-fleet-image-evidence")
-    parser.add_argument("action", choices=("publish-running",))
-    parser.parse_args()
+    publishers = {"publish-running": (LIVE, LIVE_EXPORT),
+                  "publish-ports": (DEPLOYMENT_PORTS, PUBLICATIONS),
+                  "publish-ssh": (DEPLOYMENT_SSH, SSH_EXPORT)}
+    parser.add_argument("action", choices=publishers)
+    args = parser.parse_args()
     try:
         if os.geteuid() != 0:
             raise ValueError("image_publisher_uid")
-        parent = LIVE.parent.lstat()
+        target, schema = publishers[args.action]
+        parent = target.parent.lstat()
         if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
             raise ValueError("image_publisher_directory")
         raw = sys.stdin.buffer.read(CATALOG_BYTES + 1)
         if len(raw) > CATALOG_BYTES:
             raise ValueError("image_export_budget")
         document = decode(raw)
-        validate(document, LIVE_EXPORT)
-        if len({row["alias"] for row in document["entries"]}) != len(document["entries"]):
+        validate(document, schema)
+        entries = document.get("entries", [])
+        keys = {row["alias"] if target == LIVE else tuple(row[key] for key in sorted(row)) for row in entries}
+        if len(keys) != len(entries):
             raise ValueError("duplicate_image_alias")
-        atomic_write(LIVE, encode(document), mode=0o640)
+        atomic_write(target, encode(document), mode=0o640)
         return 0
     except (OSError, ValueError, RecursionError):
         print("image_export_unavailable", file=sys.stderr)
